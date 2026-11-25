@@ -5,8 +5,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import androidx.core.graphics.withTranslation
 import com.chronoccd.studio.data.TimestampConfig
 import com.chronoccd.studio.data.TimestampPosition
+import java.time.LocalDateTime
 import kotlin.math.min
 
 /**
@@ -14,24 +16,33 @@ import kotlin.math.min
  *
  * Draws hexagonal LED segments with a classic 6-degree rightward quartz slant and
  * 4-pass phosphor halation (Outer CCD Bleed -> Inner Glow -> Core Segment -> Hot Saturated Spine).
- * Executed inside the ISP pipeline BEFORE the final JPEG 4:2:0 DCT compression pass so that
- * the timestamp exhibits genuine digicam chroma bleed and mosquito ringing into the image.
+ * Caches compiled paths & paints per (text, imageWidth, imageHeight, config) to avoid per-frame
+ * allocations when rendering the live viewfinder overlay.
  */
 object QuartzTimestampRenderer {
 
-    // Segment indices for a 9-segment glyph cell:
-    // 0: Top horizontal
-    // 1: Top-left vertical
-    // 2: Top-right vertical
-    // 3: Middle horizontal
-    // 4: Bottom-left vertical
-    // 5: Bottom-right vertical
-    // 6: Bottom horizontal
-    // 7: Top-center vertical (for T, I, etc.)
-    // 8: Bottom-center vertical (for T, I, etc.)
-    // 9: Diagonal top-left to center (for M, N, K, Y)
-    // 10: Diagonal top-right to center (for M, V, Y, K)
-    // 11: Diagonal center to bottom-right (for R, N, K)
+    private data class CacheKey(
+        val text: String,
+        val imageWidth: Int,
+        val imageHeight: Int,
+        val config: TimestampConfig
+    )
+
+    private class CompiledStamp(
+        val startX: Float,
+        val startY: Float,
+        val corePath: Path,
+        val spinePath: Path,
+        val outerPaint: Paint?,
+        val innerPaint: Paint?,
+        val corePaint: Paint,
+        val spinePaint: Paint
+    )
+
+    private val cacheLock = Any()
+    private var cachedKey: CacheKey? = null
+    private var cachedStamp: CompiledStamp? = null
+
     private val glyphMap: Map<Char, IntArray> = mapOf(
         '0' to intArrayOf(0, 1, 2, 4, 5, 6),
         '1' to intArrayOf(2, 5),
@@ -44,7 +55,6 @@ object QuartzTimestampRenderer {
         '8' to intArrayOf(0, 1, 2, 3, 4, 5, 6),
         '9' to intArrayOf(0, 1, 2, 3, 5, 6),
         '-' to intArrayOf(3),
-        // Month letters (JAN, FEB, MAR, APR, MAY, JUN, JUL, AUG, SEP, OCT, NOV, DEC)
         'A' to intArrayOf(0, 1, 2, 3, 4, 5),
         'B' to intArrayOf(0, 1, 2, 3, 4, 5, 6),
         'C' to intArrayOf(0, 1, 4, 6),
@@ -72,12 +82,41 @@ object QuartzTimestampRenderer {
         canvas: Canvas,
         imageWidth: Int,
         imageHeight: Int,
-        config: TimestampConfig
+        config: TimestampConfig,
+        now: LocalDateTime = LocalDateTime.now()
     ) {
         if (!config.enabled) return
-        val text = config.formattedString()
+        val text = config.formattedString(now)
         if (text.isBlank()) return
 
+        val key = CacheKey(text, imageWidth, imageHeight, config)
+        val stamp = synchronized(cacheLock) {
+            if (cachedKey == key && cachedStamp != null) {
+                cachedStamp!!
+            } else {
+                compileStamp(text, imageWidth, imageHeight, config).also {
+                    cachedKey = key
+                    cachedStamp = it
+                }
+            }
+        }
+
+        canvas.withTranslation(stamp.startX, stamp.startY) {
+            // Classic 6-degree rightward quartz italic slant
+            skew(-0.105f, 0f)
+            stamp.outerPaint?.let { drawPath(stamp.corePath, it) }
+            stamp.innerPaint?.let { drawPath(stamp.corePath, it) }
+            drawPath(stamp.corePath, stamp.corePaint)
+            drawPath(stamp.spinePath, stamp.spinePaint)
+        }
+    }
+
+    private fun compileStamp(
+        text: String,
+        imageWidth: Int,
+        imageHeight: Int,
+        config: TimestampConfig
+    ): CompiledStamp {
         val minDim = min(imageWidth, imageHeight).toFloat()
         val charH = (minDim * 0.040f * config.scaleMultiplier).coerceIn(14f, 140f)
         val charW = charH * 0.56f
@@ -85,7 +124,6 @@ object QuartzTimestampRenderer {
         val spacing = charW * 0.34f
         val narrowW = charW * 0.38f
 
-        // Compute total width of rendered string
         var totalW = 0f
         text.forEachIndexed { idx, ch ->
             totalW += when (ch) {
@@ -108,7 +146,6 @@ object QuartzTimestampRenderer {
         val glowScale = config.glowIntensity.coerceIn(0f, 1.5f)
         val led = config.ledColor
 
-        // Prepare paths for all segments in the string
         val corePath = Path()
         val spinePath = Path()
 
@@ -141,39 +178,33 @@ object QuartzTimestampRenderer {
             }
         }
 
-        canvas.save()
-        canvas.translate(startX, startY)
-        // Classic 6-degree rightward quartz italic slant
-        canvas.skew(-0.105f, 0f)
-
-        // Pass 1: Outer CCD Charge Bleed Halo
-        if (glowScale > 0.05f) {
-            val outerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val outerPaint = if (glowScale > 0.05f) {
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL_AND_STROKE
                 strokeWidth = segThick * 1.4f
                 color = applyAlpha(led.outerBleedHex, (0.36f * glowScale).coerceIn(0f, 0.85f))
                 maskFilter = BlurMaskFilter((segThick * 2.2f * glowScale).coerceAtLeast(1.5f), BlurMaskFilter.Blur.NORMAL)
             }
-            canvas.drawPath(corePath, outerPaint)
+        } else {
+            null
+        }
 
-            // Pass 2: Inner Phosphor Halation
-            val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val innerPaint = if (glowScale > 0.05f) {
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL_AND_STROKE
                 strokeWidth = segThick * 0.65f
                 color = applyAlpha(led.innerGlowHex, (0.68f * glowScale).coerceIn(0f, 0.95f))
                 maskFilter = BlurMaskFilter((segThick * 0.85f * glowScale).coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
             }
-            canvas.drawPath(corePath, innerPaint)
+        } else {
+            null
         }
 
-        // Pass 3: Crisp Hexagonal LED Segment Core
         val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = led.coreHex
         }
-        canvas.drawPath(corePath, corePaint)
 
-        // Pass 4: Hot Saturated Filament Center Spine
         val hotCoreColor = blendColors(led.coreHex, 0xFFFFF8E7.toInt(), 0.48f)
         val spinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -181,9 +212,17 @@ object QuartzTimestampRenderer {
             strokeWidth = (segThick * 0.32f).coerceAtLeast(1f)
             color = hotCoreColor
         }
-        canvas.drawPath(spinePath, spinePaint)
 
-        canvas.restore()
+        return CompiledStamp(
+            startX = startX,
+            startY = startY,
+            corePath = corePath,
+            spinePath = spinePath,
+            outerPaint = outerPaint,
+            innerPaint = innerPaint,
+            corePaint = corePaint,
+            spinePaint = spinePaint
+        )
     }
 
     private fun addDot(corePath: Path, spinePath: Path, cx: Float, cy: Float, radius: Float) {

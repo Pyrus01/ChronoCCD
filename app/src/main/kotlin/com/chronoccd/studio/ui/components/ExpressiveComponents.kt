@@ -52,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -393,11 +394,28 @@ fun DigicamPersonaSelectorStrip(
 }
 
 @Composable
+fun rememberLiveTimestampNow(enabled: Boolean): java.time.LocalDateTime {
+    var now by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(java.time.LocalDateTime.now())
+    }
+    androidx.compose.runtime.LaunchedEffect(enabled) {
+        if (!enabled) return@LaunchedEffect
+        while (true) {
+            now = java.time.LocalDateTime.now()
+            val secsUntilNextMinute = (60 - now.second).coerceAtLeast(1)
+            kotlinx.coroutines.delay(secsUntilNextMinute * 1000L)
+        }
+    }
+    return now
+}
+
+@Composable
 fun ViewfinderQuartzTimestampOverlay(
     timestampConfig: TimestampConfig,
     modifier: Modifier = Modifier
 ) {
     if (!timestampConfig.enabled) return
+    val liveNow = rememberLiveTimestampNow(enabled = true)
     Canvas(modifier = modifier) {
         val w = size.width.toInt()
         val h = size.height.toInt()
@@ -406,7 +424,8 @@ fun ViewfinderQuartzTimestampOverlay(
                 canvas = drawContext.canvas.nativeCanvas,
                 imageWidth = w,
                 imageHeight = h,
-                config = timestampConfig
+                config = timestampConfig,
+                now = liveNow
             )
         }
     }
@@ -572,9 +591,9 @@ fun AdjacentModePeekStrip(
 @Composable
 fun CameraLookPill(
     persona: DigicamPersona,
+    modifier: Modifier = Modifier,
     overrideTitle: String? = null,
-    swipeDirection: Int = 1,
-    modifier: Modifier = Modifier
+    swipeDirection: Int = 1
 ) {
     val motion = motionScheme
     Surface(
@@ -646,6 +665,7 @@ fun ExpressiveTimestampPill(
 ) {
     val motion = motionScheme
     val enabled = timestampConfig.enabled
+    val liveNow = rememberLiveTimestampNow(enabled = enabled)
     val containerColor by animateColorAsState(
         targetValue = if (enabled) colorScheme.tertiaryContainer else colorScheme.surfaceContainerHigh,
         animationSpec = motion.defaultEffectsSpec(),
@@ -666,31 +686,41 @@ fun ExpressiveTimestampPill(
         shape = RoundedCornerShape(cornerRadius),
         color = containerColor,
         border = if (!enabled) BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.55f)) else null,
-        modifier = modifier
-            .clip(RoundedCornerShape(cornerRadius))
-            .clickable(onClick = onToggle)
+        modifier = modifier.clip(RoundedCornerShape(cornerRadius))
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = "Toggle Classic Timestamp",
-                tint = contentColor,
-                modifier = Modifier.size(17.dp)
-            )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .clickable(onClick = onToggle)
+                    .padding(
+                        start = 10.dp,
+                        end = if (enabled) 6.dp else 10.dp,
+                        top = 7.dp,
+                        bottom = 7.dp
+                    )
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = if (enabled) "Disable Classic Timestamp" else "Enable Classic Timestamp",
+                    tint = contentColor,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
             AnimatedVisibility(visible = enabled) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Spacer(Modifier.width(6.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .clickable(onClick = onCycleFormat)
+                        .padding(start = 2.dp, end = 10.dp, top = 7.dp, bottom = 7.dp)
+                ) {
                     Text(
-                        text = timestampConfig.formattedString(),
+                        text = timestampConfig.formattedString(liveNow),
                         style = typography.labelSmall.copy(
                             fontWeight = FontWeight.SemiBold,
                             fontFeatureSettings = "tnum"
                         ),
-                        color = contentColor,
-                        modifier = Modifier.clickable(onClick = onCycleFormat)
+                        color = contentColor
                     )
                 }
             }

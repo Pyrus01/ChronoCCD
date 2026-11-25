@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.PhotoFilter
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalToggleButton
+import androidx.compose.material3.FilledTonalToggleButtonDefaults
 import androidx.compose.material3.FloatingToolbarDefaults
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
@@ -39,8 +41,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.FilledTonalToggleButton
-import androidx.compose.material3.FilledTonalToggleButtonDefaults
 import androidx.compose.material3.ToggleButtonShapes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -61,6 +61,11 @@ import com.chronoccd.studio.ui.screens.CameraScreen
 import com.chronoccd.studio.ui.screens.EditorScreen
 import com.chronoccd.studio.ui.theme.ChronoCCDTheme
 
+data class SharedImageEvent(
+    val uri: Uri,
+    val seq: Long
+)
+
 private data class ExpressiveNavItem(
     val tab: AppTab,
     val unselectedIcon: ImageVector,
@@ -71,14 +76,16 @@ private data class ExpressiveNavItem(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ChronoCCDAppRoot(
-    initialSharedImageUri: Uri? = null,
+    sharedImageEvent: SharedImageEvent? = null,
+    onSharedImageConsumed: () -> Unit = {},
     viewModel: ChronoCCDViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
-    LaunchedEffect(initialSharedImageUri) {
-        if (initialSharedImageUri != null) {
-            viewModel.loadImageFromUri(initialSharedImageUri)
+    LaunchedEffect(sharedImageEvent) {
+        if (sharedImageEvent != null) {
+            viewModel.loadImageFromUri(sharedImageEvent.uri)
+            onSharedImageConsumed()
         }
     }
 
@@ -220,7 +227,7 @@ fun ChronoCCDAppRoot(
                         AppTab.CAMERA -> CameraScreen(
                             uiState = uiState,
                             contentPadding = contentPadding,
-                            onSelectPersona = { viewModel.selectPersona(it) },
+                            captureDecodeExecutor = viewModel.captureDecodeExecutor,
                             onSwipeNextLook = onSwipeNextLook,
                             onSwipePrevLook = onSwipePrevLook,
                             onToggleXenonFlash = viewModel::toggleXenonFlash,
@@ -235,10 +242,9 @@ fun ChronoCCDAppRoot(
                             onCapturePhoto = { bmp, note, linearTonemap ->
                                 viewModel.captureFromSimulatedSceneOrBitmap(bmp, note, linearTonemap)
                             },
-                            onCaptureError = viewModel::showBannerMessage,
                             onPickGalleryUri = viewModel::loadImageFromUri,
                             onOpenEditor = { viewModel.selectTab(AppTab.DARKROOM) },
-                            onToggleNativeSizeExport = viewModel::toggleExportNativeInternalSize,
+                            onCaptureError = viewModel::showBannerMessage,
                             onToggleFullSensorResolution = viewModel::toggleFullSensorResolution
                         )
 
@@ -255,11 +261,11 @@ fun ChronoCCDAppRoot(
                             onCycleTimestampFormat = {
                                 viewModel.cycleTimestampStyle()
                             },
-                            onToggleFullSensorResolution = viewModel::toggleFullSensorResolution,
                             onSetShowOriginal = viewModel::setShowOriginalComparison,
                             onPickGalleryUri = viewModel::loadImageFromUri,
                             onSaveToGallery = viewModel::saveCurrentToRollAndGallery,
-                            onSharePhoto = viewModel::shareCurrentPhoto
+                            onSharePhoto = viewModel::shareCurrentPhoto,
+                            onToggleFullSensorResolution = viewModel::toggleFullSensorResolution
                         )
                     }
                 }

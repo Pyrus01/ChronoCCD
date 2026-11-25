@@ -99,6 +99,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
@@ -108,7 +111,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.chronoccd.studio.data.DigicamPersona
 import com.chronoccd.studio.data.NostalgicDigicamCatalog
 import com.chronoccd.studio.isp.DigicamAgslShader
 import com.chronoccd.studio.ui.ChronoCCDUiState
@@ -122,9 +124,10 @@ import com.chronoccd.studio.ui.components.ResolutionModeToggleBadge
 import com.chronoccd.studio.ui.components.ViewfinderQuartzTimestampOverlay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.concurrent.Executors
+import java.util.concurrent.Executor
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -132,7 +135,7 @@ import kotlin.math.roundToInt
 fun CameraScreen(
     uiState: ChronoCCDUiState,
     contentPadding: PaddingValues,
-    onSelectPersona: (DigicamPersona) -> Unit,
+    captureDecodeExecutor: Executor,
     onSwipeNextLook: () -> Unit,
     onSwipePrevLook: () -> Unit,
     onToggleXenonFlash: () -> Unit,
@@ -141,12 +144,11 @@ fun CameraScreen(
     onToggleCameraLens: () -> Unit,
     onSetZoom: (Float) -> Unit,
     onCapturePhoto: (Bitmap?, String, Boolean) -> Unit,
-    onCaptureError: (String) -> Unit = {},
     onPickGalleryUri: (android.net.Uri) -> Unit,
     onOpenEditor: () -> Unit,
-    onToggleNativeSizeExport: () -> Unit = {},
-    onToggleFullSensorResolution: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCaptureError: (String) -> Unit = {},
+    onToggleFullSensorResolution: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -190,16 +192,9 @@ fun CameraScreen(
     var maxZoomRatio by remember { mutableFloatStateOf(5.0f) }
     var isTakingPicture by remember { mutableStateOf(false) }
 
-    // Dedicated single-thread executor for off-main-thread JPEG decoding
-    val captureExecutor = remember { Executors.newSingleThreadExecutor() }
-    DisposableEffect(captureExecutor) {
-        onDispose {
-            captureExecutor.shutdown()
-        }
-    }
-
-    // Live smoothed accelerometer roll-angle horizon indicator
+    // Live smoothed accelerometer roll-angle horizon indicator (gated against flat-lay jitter)
     var rollAngleDeg by remember { mutableFloatStateOf(0f) }
+    var isFlatLay by remember { mutableStateOf(false) }
     DisposableEffect(context) {
         val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         val accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -209,6 +204,12 @@ fun CameraScreen(
                 override fun onSensorChanged(event: SensorEvent) {
                     val ax = event.values[0]
                     val ay = event.values[1]
+                    val inPlaneMag = hypot(ax.toDouble(), ay.toDouble()).toFloat()
+                    if (inPlaneMag < 2.5f) {
+                        isFlatLay = true
+                        return
+                    }
+                    isFlatLay = false
                     val rawDeg = Math.toDegrees(atan2(ax.toDouble(), ay.toDouble())).toFloat()
                     var delta = rawDeg - smoothedDeg
                     while (delta > 180f) delta -= 360f
@@ -334,13 +335,13 @@ fun CameraScreen(
         }
     }
 
-    LaunchedEffect(uiState.digitalZoom, minZoomRatio, maxZoomRatio) {
+    LaunchedEffect(uiState.digitalZoom, cameraControlRef, minZoomRatio, maxZoomRatio) {
         runCatching {
             cameraControlRef?.setZoomRatio(uiState.digitalZoom.coerceIn(minZoomRatio, maxZoomRatio))
         }
     }
 
-    LaunchedEffect(uiState.ispTuning.xenonFlashEnabled) {
+    LaunchedEffect(uiState.ispTuning.xenonFlashEnabled, imageCaptureRef) {
         runCatching {
             imageCaptureRef?.flashMode = if (uiState.ispTuning.xenonFlashEnabled) {
                 ImageCapture.FLASH_MODE_ON
@@ -382,7 +383,6 @@ fun CameraScreen(
     val prevPersona = NostalgicDigicamCatalog[(currentIndex - 1 + NostalgicDigicamCatalog.size) % NostalgicDigicamCatalog.size]
     val nextPersona = NostalgicDigicamCatalog[(currentIndex + 1) % NostalgicDigicamCatalog.size]
 
-    // Horizontal swipe state for switching between the 5 2000s looks
     val dragOffsetX = remember { Animatable(0f) }
     var swipeDirection by remember { mutableIntStateOf(1) }
 
@@ -551,7 +551,6 @@ fun CameraScreen(
                     }
             ) {
                 if (hasCameraPermission) {
-                    // Live CameraX Preview with Real-Time AGSL Shader
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -568,11 +567,13 @@ fun CameraScreen(
                                     previewViewRef = this
                                 }
                             },
+                            onRelease = {
+                                previewViewRef = null
+                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
                 } else {
-                    // Clean tap-to-grant Camera permission prompt
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
@@ -633,54 +634,62 @@ fun CameraScreen(
                 // Top-Center Camera Look Pill
                 CameraLookPill(
                     persona = uiState.selectedPersona,
-                    swipeDirection = swipeDirection,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 14.dp)
+                        .padding(top = 14.dp),
+                    swipeDirection = swipeDirection
                 )
 
-                // Live Smoothed Accelerometer Roll-Angle Horizon Indicator
+                // Live Smoothed Accelerometer Roll-Angle Horizon Indicator (fades out in flat-lay)
                 if (hasCameraPermission) {
                     val roundedDeg = rollAngleDeg.roundToInt()
                     val isLevel = abs(roundedDeg) <= 1
+                    val levelAlpha by animateFloatAsState(
+                        targetValue = if (isFlatLay) 0f else 1f,
+                        animationSpec = motion.defaultEffectsSpec(),
+                        label = "horizonVisibilityAlpha"
+                    )
                     val levelColor by animateColorAsState(
                         targetValue = if (isLevel) colorScheme.tertiary else Color.White.copy(alpha = 0.72f),
                         animationSpec = motion.fastEffectsSpec(),
                         label = "horizonLevelColor"
                     )
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(width = 160.dp, height = 28.dp)
-                    ) {
-                        Canvas(
+                    if (levelAlpha > 0.02f) {
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer { rotationZ = -rollAngleDeg }
+                                .align(Alignment.Center)
+                                .size(width = 160.dp, height = 28.dp)
+                                .graphicsLayer { alpha = levelAlpha }
                         ) {
-                            val cy = size.height / 2f
-                            drawLine(
-                                color = levelColor,
-                                start = Offset(0f, cy),
-                                end = Offset(size.width * 0.38f, cy),
-                                strokeWidth = (if (isLevel) 2.dp else 1.5.dp).toPx()
-                            )
-                            drawLine(
-                                color = levelColor,
-                                start = Offset(size.width * 0.62f, cy),
-                                end = Offset(size.width, cy),
-                                strokeWidth = (if (isLevel) 2.dp else 1.5.dp).toPx()
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer { rotationZ = -rollAngleDeg }
+                            ) {
+                                val cy = size.height / 2f
+                                drawLine(
+                                    color = levelColor,
+                                    start = Offset(0f, cy),
+                                    end = Offset(size.width * 0.38f, cy),
+                                    strokeWidth = (if (isLevel) 2.dp else 1.5.dp).toPx()
+                                )
+                                drawLine(
+                                    color = levelColor,
+                                    start = Offset(size.width * 0.62f, cy),
+                                    end = Offset(size.width, cy),
+                                    strokeWidth = (if (isLevel) 2.dp else 1.5.dp).toPx()
+                                )
+                            }
+                            Text(
+                                text = "${roundedDeg}°",
+                                style = typography.labelSmall.copy(
+                                    fontWeight = if (isLevel) FontWeight.Bold else FontWeight.Medium,
+                                    fontFeatureSettings = "tnum"
+                                ),
+                                color = levelColor
                             )
                         }
-                        Text(
-                            text = "${roundedDeg}°",
-                            style = typography.labelSmall.copy(
-                                fontWeight = if (isLevel) FontWeight.Bold else FontWeight.Medium,
-                                fontFeatureSettings = "tnum"
-                            ),
-                            color = levelColor
-                        )
                     }
                 }
 
@@ -696,8 +705,8 @@ fun CameraScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
                         ) {
                             zoomStops.forEach { (zoomVal, label) ->
                                 val isSelected = abs(uiState.digitalZoom - zoomVal) < 0.25f
@@ -714,10 +723,11 @@ fun CameraScreen(
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .size(38.dp)
+                                        .size(44.dp)
                                         .clip(CircleShape)
                                         .background(chipBg)
-                                        .clickable {
+                                        .semantics { selected = isSelected }
+                                        .clickable(role = Role.Button) {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onSetZoom(zoomVal)
                                         }
@@ -756,11 +766,12 @@ fun CameraScreen(
                 .padding(horizontal = 42.dp, vertical = 14.dp)
         ) {
             // Left: Expressive Squircle Thumbnail with Background Processing Indicator
-            val thumbBitmap = uiState.processedBitmap ?: uiState.sourceBitmap
+            val thumbBitmap = uiState.processedBitmap ?: uiState.sourceBitmap ?: uiState.lastThumbnailBitmap
+            val hasEditablePhoto = uiState.sourceBitmap != null || uiState.processedBitmap != null
             ExpressiveSideActionTile(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    if (uiState.capturedRoll.isNotEmpty() || uiState.processedBitmap != null || uiState.sourceBitmap != null) {
+                    if (hasEditablePhoto) {
                         onOpenEditor()
                     } else {
                         photoPickerLauncher.launch(
@@ -772,7 +783,7 @@ fun CameraScreen(
                 if (thumbBitmap != null) {
                     Image(
                         bitmap = thumbBitmap.asImageBitmap(),
-                        contentDescription = "Open in Editor",
+                        contentDescription = if (hasEditablePhoto) "Open in Editor" else "Choose photo from Gallery",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -824,7 +835,7 @@ fun CameraScreen(
                         val mainExecutor = ContextCompat.getMainExecutor(context)
                         // STEP 1: Strictly use the ImageCapture still, never the preview stream
                         capture.takePicture(
-                            captureExecutor,
+                            captureDecodeExecutor,
                             object : ImageCapture.OnImageCapturedCallback() {
                                 override fun onCaptureSuccess(image: ImageProxy) {
                                     val bmp = try {
@@ -903,7 +914,7 @@ private fun configureImageCaptureWithCharacteristics(
     val appliedSummary = mutableListOf<String>()
     var linearTonemapActive = false
 
-    // 1. NOISE_REDUCTION_MODE (OFF or MINIMAL, fallback to FAST) — attached ONLY to ImageCapture, never to Preview
+    // 1. NOISE_REDUCTION_MODE (OFF or MINIMAL, fallback to FAST) — attached ONLY to ImageCapture
     if (CaptureRequest.NOISE_REDUCTION_MODE in availableKeys) {
         val nrModes = characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
         val chosenNr = when {
@@ -918,7 +929,7 @@ private fun configureImageCaptureWithCharacteristics(
         }
     }
 
-    // 2. EDGE_MODE (OFF, fallback to FAST) — attached ONLY to ImageCapture, never to Preview
+    // 2. EDGE_MODE (OFF, fallback to FAST) — attached ONLY to ImageCapture
     if (CaptureRequest.EDGE_MODE in availableKeys) {
         val edgeModes = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
         val chosenEdge = when {
@@ -932,9 +943,7 @@ private fun configureImageCaptureWithCharacteristics(
         }
     }
 
-    // 3. Linear Tonemap: only use TONEMAP_MODE_GAMMA_VALUE if explicitly listed;
-    // avoid forcing a raw (0,0)->(1,1) TONEMAP_MODE_CONTRAST_CURVE on 8-bit JPEG ImageCapture
-    // because Pixel Lyric HAL drops AE post-gain by ~3.5 EV when contrast curve is overridden.
+    // 3. Linear Tonemap: only use TONEMAP_MODE_GAMMA_VALUE if explicitly listed
     if (CaptureRequest.TONEMAP_MODE in availableKeys) {
         val tonemapModes = characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: intArrayOf()
         if (CaptureRequest.TONEMAP_MODE_GAMMA_VALUE in tonemapModes && CaptureRequest.TONEMAP_GAMMA in availableKeys) {

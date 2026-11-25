@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import androidx.core.content.edit
+import androidx.core.graphics.scale
 import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -37,6 +39,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -44,6 +47,11 @@ import java.io.FileOutputStream
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicLong
 
 enum class AppTab {
     CAMERA,
@@ -75,6 +83,7 @@ data class ChronoCCDUiState(
     val sourceBitmap: Bitmap? = null,
     val sourceLinearTonemapActive: Boolean = false,
     val processedBitmap: Bitmap? = null,
+    val lastThumbnailBitmap: Bitmap? = null,
     val latestTelemetry: IspPipelineTelemetry? = null,
     val isProcessingIsp: Boolean = false,
     val showOriginalComparison: Boolean = false,
@@ -95,14 +104,18 @@ private data class CaptureJobRequest(
     val linearTonemapActive: Boolean,
     val persona: DigicamPersona,
     val tuning: IspUserTuning,
-    val timestampConfig: TimestampConfig
+    val timestampConfig: TimestampConfig,
+    val editorSessionId: Long
 )
 
 class ChronoCCDViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val KEY_USE_FULL_SENSOR_RES = "use_full_sensor_resolution"
+        private const val MAX_ROLL_FILES = 20
         const val MAX_PENDING_CAPTURES = 4
+        private val EXIF_DATE_FORMAT: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss")
     }
 
     private val prefs = application.getSharedPreferences("chronoccd_prefs", Context.MODE_PRIVATE)
@@ -123,9 +136,35 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val uiState: StateFlow<ChronoCCDUiState> = _uiState.asStateFlow()
 
+    private val captureDecodeService: ExecutorService = Executors.newSingleThreadExecutor()
+
+    /**
+     * Rejection-safe ViewModel-scoped executor for CameraX still-capture decoding so leaving
+     * CameraScreen mid-capture never triggers RejectedExecutionException.
+     */
+    val captureDecodeExecutor: Executor = Executor { command ->
+        if (!captureDecodeService.isShutdown) {
+            try {
+                captureDecodeService.execute(command)
+            } catch (_: RejectedExecutionException) {
+                // ViewModel is tearing down; safely drop late callback
+            }
+        }
+    }
+
     private var pipelineJob: Job? = null
     private var needsReprocessOnEditorOpen: Boolean = false
-    private val captureQueue = Channel<CaptureJobRequest>(Channel.UNLIMITED)
+    private var lastProcessedWasPreview: Boolean = false
+    private val editorSessionId = AtomicLong(0L)
+
+    private val captureQueue = Channel<CaptureJobRequest>(
+        capacity = Channel.UNLIMITED,
+        onUndeliveredElement = { req ->
+            if (!req.rawBitmap.isRecycled) {
+                req.rawBitmap.recycle()
+            }
+        }
+    )
 
     init {
         startCaptureQueueWorker()
@@ -134,15 +173,12 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                 val recent = withContext(Dispatchers.IO) {
                     loadMostRecentAppPhoto(getApplication())
                 }
-                if (recent != null && _uiState.value.sourceBitmap == null) {
+                if (recent != null) {
                     _uiState.update { state ->
-                        if (state.sourceBitmap == null) {
-                            state.copy(
-                                sourceBitmap = recent.first,
-                                sourceLinearTonemapActive = false,
-                                processedBitmap = recent.first,
-                                currentSourceLabel = recent.second
-                            )
+                        if (state.lastThumbnailBitmap == null && state.processedBitmap == null) {
+                            // Keep startup thumbnail separate from Editor sourceBitmap to avoid
+                            // double-filtering and double-stamping already-processed exports.
+                            state.copy(lastThumbnailBitmap = recent.first)
                         } else {
                             recent.first.recycle()
                             state
@@ -152,7 +188,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-                // Non-fatal: app opens cleanly with empty editor state
+                // Non-fatal: app opens cleanly with empty thumbnail state
             }
         }
     }
@@ -161,6 +197,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         super.onCleared()
         pipelineJob?.cancel()
         captureQueue.close()
+        captureDecodeService.shutdown()
     }
 
     fun selectTab(tab: AppTab) {
@@ -202,7 +239,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
             updatedFullRes = next.useFullSensorResolution
             state.copy(ispTuning = next)
         }
-        prefs.edit().putBoolean(KEY_USE_FULL_SENSOR_RES, updatedFullRes).apply()
+        prefs.edit { putBoolean(KEY_USE_FULL_SENSOR_RES, updatedFullRes) }
         reprocessCurrentImage()
     }
 
@@ -242,7 +279,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             )
         }
-        prefs.edit().putBoolean(KEY_USE_FULL_SENSOR_RES, nextFull).apply()
+        prefs.edit { putBoolean(KEY_USE_FULL_SENSOR_RES, nextFull) }
         reprocessCurrentImage()
     }
 
@@ -315,6 +352,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun loadBuiltInDemoScene(sceneId: String) {
         val preset = BuiltInDemoScenes.find { it.id == sceneId } ?: BuiltInDemoScenes.first()
+        editorSessionId.incrementAndGet()
         viewModelScope.launch {
             try {
                 val bmp = withContext(Dispatchers.Default) {
@@ -338,6 +376,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun loadImageFromUri(uri: Uri) {
+        editorSessionId.incrementAndGet()
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessingIsp = true) }
             try {
@@ -399,7 +438,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
             linearTonemapActive = linearTonemapActive,
             persona = state.selectedPersona,
             tuning = state.ispTuning,
-            timestampConfig = state.timestampConfig
+            timestampConfig = state.timestampConfig,
+            editorSessionId = editorSessionId.get()
         )
 
         _uiState.update { current ->
@@ -462,13 +502,14 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                     }
 
                     val remainingAfterThis = (_uiState.value.pendingCapturesCount - 1).coerceAtLeast(0)
-                    val editorSourceBmp: Bitmap? = if (remainingAfterThis == 0) {
+                    val editorUnchanged = editorSessionId.get() == job.editorSessionId
+                    val editorSourceBmp: Bitmap? = if (remainingAfterThis == 0 && editorUnchanged) {
                         if (!job.tuning.useFullSensorResolution && maxOf(job.rawBitmap.width, job.rawBitmap.height) > 2048) {
                             val scale = 2048f / maxOf(job.rawBitmap.width, job.rawBitmap.height).toFloat()
                             val sw = (job.rawBitmap.width * scale).toInt().coerceAtLeast(64)
                             val sh = (job.rawBitmap.height * scale).toInt().coerceAtLeast(64)
                             withContext(Dispatchers.Default) {
-                                Bitmap.createScaledBitmap(job.rawBitmap, sw, sh, true)
+                                job.rawBitmap.scale(sw, sh)
                             }
                         } else {
                             keepRawAsEditorSource = true
@@ -478,22 +519,36 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                         null
                     }
 
-                    needsReprocessOnEditorOpen = false
+                    if (editorUnchanged) {
+                        needsReprocessOnEditorOpen = false
+                        lastProcessedWasPreview = false
+                    }
+
                     _uiState.update { current ->
                         val nextPending = (current.pendingCapturesCount - 1).coerceAtLeast(0)
+                        val shouldUpdateEditor = editorSessionId.get() == job.editorSessionId
                         current.copy(
                             pendingCapturesCount = nextPending,
                             isCapturingPhoto = nextPending > 0,
                             triggerXenonStrobeOverlay = false,
-                            sourceBitmap = editorSourceBmp ?: current.sourceBitmap,
-                            sourceLinearTonemapActive = if (editorSourceBmp != null) {
+                            lastThumbnailBitmap = fullResult.bitmap,
+                            sourceBitmap = if (shouldUpdateEditor && editorSourceBmp != null) {
+                                editorSourceBmp
+                            } else {
+                                current.sourceBitmap
+                            },
+                            sourceLinearTonemapActive = if (shouldUpdateEditor && editorSourceBmp != null) {
                                 job.linearTonemapActive
                             } else {
                                 current.sourceLinearTonemapActive
                             },
-                            processedBitmap = fullResult.bitmap,
-                            latestTelemetry = fullResult.telemetry,
-                            currentSourceLabel = "${job.sourceNote} • ${job.persona.shortCode}",
+                            processedBitmap = if (shouldUpdateEditor) fullResult.bitmap else current.processedBitmap,
+                            latestTelemetry = if (shouldUpdateEditor) fullResult.telemetry else current.latestTelemetry,
+                            currentSourceLabel = if (shouldUpdateEditor) {
+                                "${job.sourceNote} • ${job.persona.shortCode}"
+                            } else {
+                                current.currentSourceLabel
+                            },
                             capturedRoll = listOfNotNull(savedRollItem) + current.capturedRoll,
                             statusBannerMessage = if (nextPending == 0) {
                                 if (gallerySuccess) {
@@ -568,10 +623,12 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                     item to exported
                 }
 
+                lastProcessedWasPreview = false
                 _uiState.update { current ->
                     current.copy(
                         isProcessingIsp = false,
                         processedBitmap = highResResult.bitmap,
+                        lastThumbnailBitmap = highResResult.bitmap,
                         latestTelemetry = highResResult.telemetry,
                         capturedRoll = listOfNotNull(rollItem) + current.capturedRoll,
                         statusBannerMessage = if (gallerySuccess) {
@@ -595,18 +652,58 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun shareCurrentPhoto(context: Context) {
-        val bmp = _uiState.value.processedBitmap ?: return
-        val persona = _uiState.value.selectedPersona
+        val state = _uiState.value
+        val source = state.sourceBitmap
+        val currentProcessed = state.processedBitmap ?: return
+        val persona = state.selectedPersona
         val exportQuality = persona.ispSpec.finalExportJpegQuality.coerceIn(92, 100)
+        val needsFullExport = lastProcessedWasPreview && source != null
+
         viewModelScope.launch {
+            if (needsFullExport) {
+                _uiState.update { it.copy(isProcessingIsp = true) }
+            }
             try {
+                val exportBytes: ByteArray?
+                val exportBitmap: Bitmap
+                if (lastProcessedWasPreview && source != null) {
+                    val fullResult = withContext(Dispatchers.Default) {
+                        DigicamIspPipeline.processBitmap(
+                            source = source,
+                            persona = persona,
+                            tuning = state.ispTuning,
+                            timestampConfig = state.timestampConfig,
+                            isPreviewMode = false,
+                            linearTonemapActive = state.sourceLinearTonemapActive
+                        )
+                    }
+                    lastProcessedWasPreview = false
+                    exportBytes = fullResult.jpegBytes
+                    exportBitmap = fullResult.bitmap
+                    _uiState.update {
+                        it.copy(
+                            isProcessingIsp = false,
+                            processedBitmap = fullResult.bitmap,
+                            latestTelemetry = fullResult.telemetry
+                        )
+                    }
+                } else {
+                    exportBytes = null
+                    exportBitmap = currentProcessed
+                }
+
                 val shareUri = withContext(Dispatchers.IO) {
                     val shareDir = File(context.cacheDir, "shared_images").apply { mkdirs() }
                     cleanupOldShareFiles(shareDir)
                     val file = File(shareDir, "ChronoCCD_${persona.id}_${System.currentTimeMillis()}.jpg")
                     FileOutputStream(file).use { out ->
-                        bmp.compress(Bitmap.CompressFormat.JPEG, exportQuality, out)
+                        if (exportBytes != null) {
+                            out.write(exportBytes)
+                        } else {
+                            exportBitmap.compress(Bitmap.CompressFormat.JPEG, exportQuality, out)
+                        }
                     }
+                    writeExifMetadata(file, persona)
                     FileProvider.getUriForFile(
                         context,
                         "${context.packageName}.fileprovider",
@@ -624,14 +721,17 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 context.startActivity(Intent.createChooser(intent, "Share Digicam Photo"))
             } catch (e: CancellationException) {
+                _uiState.update { it.copy(isProcessingIsp = false) }
                 throw e
             } catch (_: Throwable) {
+                _uiState.update { it.copy(isProcessingIsp = false) }
                 showBannerMessage("Unable to prepare image for sharing.")
             }
         }
     }
 
     fun openRollItemInDarkroom(item: CapturedPhotoItem) {
+        editorSessionId.incrementAndGet()
         viewModelScope.launch {
             try {
                 val bmp = withContext(Dispatchers.IO) {
@@ -640,6 +740,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                 val persona = NostalgicDigicamCatalog.find { it.id == item.personaId } ?: _uiState.value.selectedPersona
                 if (bmp != null) {
                     needsReprocessOnEditorOpen = false
+                    lastProcessedWasPreview = false
                     _uiState.update {
                         it.copy(
                             selectedPersona = persona,
@@ -674,12 +775,12 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     // Expressive Theme Settings
     fun selectSeedPreset(preset: SeedPreset) {
         _uiState.update { it.copy(selectedSeedPreset = preset, syncThemeWithCamera = false) }
-        prefs.edit().putBoolean("sync_theme_camera", false).apply()
+        prefs.edit { putBoolean("sync_theme_camera", false) }
     }
 
     fun setSyncThemeWithCamera(sync: Boolean) {
         _uiState.update { it.copy(syncThemeWithCamera = sync) }
-        prefs.edit().putBoolean("sync_theme_camera", sync).apply()
+        prefs.edit { putBoolean("sync_theme_camera", sync) }
     }
 
     fun setDarkThemeOverride(override: Boolean?) {
@@ -689,12 +790,12 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
             true -> 1
             null -> -1
         }
-        prefs.edit().putInt("dark_mode_override", code).apply()
+        prefs.edit { putInt("dark_mode_override", code) }
     }
 
     fun setAmoledBlack(enabled: Boolean) {
         _uiState.update { it.copy(blackAmoledTheme = enabled) }
-        prefs.edit().putBoolean("black_amoled", enabled).apply()
+        prefs.edit { putBoolean("black_amoled", enabled) }
     }
 
     fun showBannerMessage(message: String) {
@@ -725,9 +826,11 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                         tuning = state.ispTuning,
                         timestampConfig = state.timestampConfig,
                         isPreviewMode = true,
-                        linearTonemapActive = state.sourceLinearTonemapActive
+                        linearTonemapActive = state.sourceLinearTonemapActive,
+                        isCancelled = { !coroutineContext.isActive }
                     )
                 }
+                lastProcessedWasPreview = true
                 _uiState.update {
                     it.copy(
                         processedBitmap = result.bitmap,
@@ -758,7 +861,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 ?.maxByOrNull { it.lastModified() }
             if (newestRollFile != null) {
-                val bmp = decodeSampledBitmapFromFile(newestRollFile, 4096)
+                val bmp = decodeSampledBitmapFromFile(newestRollFile, 512)
                 if (bmp != null) {
                     return bmp to "Recent Capture • ${newestRollFile.nameWithoutExtension}"
                 }
@@ -798,7 +901,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                         id
                     )
-                    val bmp = decodeSampledBitmapFromUri(context, contentUri, 4096)
+                    val bmp = decodeSampledBitmapFromUri(context, contentUri, 512)
                     if (bmp != null) {
                         bmp to "ChronoCCD • $displayName"
                     } else {
@@ -818,6 +921,30 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
             if (index >= 4 || file.lastModified() < cutoffMs) {
                 runCatching { file.delete() }
             }
+        }
+    }
+
+    private fun pruneRollDirectory(rollDir: File) {
+        val files = rollDir.listFiles()
+            ?.filter { it.isFile }
+            ?.sortedByDescending { it.lastModified() }
+            ?: return
+        if (files.size > MAX_ROLL_FILES) {
+            files.drop(MAX_ROLL_FILES).forEach { old ->
+                runCatching { old.delete() }
+            }
+        }
+    }
+
+    private fun writeExifMetadata(file: File, persona: DigicamPersona) {
+        runCatching {
+            val exif = ExifInterface(file.absolutePath)
+            val stamp = LocalDateTime.now().format(EXIF_DATE_FORMAT)
+            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
+            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, stamp)
+            exif.setAttribute(ExifInterface.TAG_MAKE, "ChronoCCD")
+            exif.setAttribute(ExifInterface.TAG_MODEL, persona.displayName)
+            exif.saveAttributes()
         }
     }
 
@@ -841,6 +968,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                     bitmap.compress(Bitmap.CompressFormat.JPEG, telemetry.effectiveJpegQuality, out)
                 }
             }
+            writeExifMetadata(file, persona)
+            pruneRollDirectory(rollDir)
             val nowStr = LocalDateTime.now().format(DateTimeFormatter.ofPattern("MMM dd, HH:mm"))
             CapturedPhotoItem(
                 id = id,
@@ -867,7 +996,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     ): Boolean {
         var insertedUri: Uri? = null
         return try {
-            val filename = "DSC_${persona.shortCode.replace("-", "_")}_${System.currentTimeMillis()}.jpg"
+            val suffix = UUID.randomUUID().toString().take(4).uppercase()
+            val filename = "DSC_${persona.shortCode.replace("-", "_")}_${System.currentTimeMillis()}_$suffix.jpg"
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, filename)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -888,6 +1018,18 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                     if (!bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) {
                         throw IllegalStateException("Failed to compress JPEG to MediaStore")
                     }
+                }
+            }
+            // Tag EXIF DateTimeOriginal / Make / Model before publishing out of IS_PENDING
+            runCatching {
+                resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                    val exif = ExifInterface(pfd.fileDescriptor)
+                    val stamp = LocalDateTime.now().format(EXIF_DATE_FORMAT)
+                    exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
+                    exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, stamp)
+                    exif.setAttribute(ExifInterface.TAG_MAKE, "ChronoCCD")
+                    exif.setAttribute(ExifInterface.TAG_MODEL, persona.displayName)
+                    exif.saveAttributes()
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

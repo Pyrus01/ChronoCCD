@@ -26,7 +26,6 @@ object DigicamAgslShader {
         uniform float3 wbGains;
         uniform float satBoost;
         uniform float shadowRollOff;
-        uniform float highlightShoulder;
         uniform float invGamma;
         uniform float toneContrast;
         uniform float deClarity;
@@ -181,9 +180,11 @@ object DigicamAgslShader {
                 bloomMeanLin *= vig;
             }
 
-            // STEP 6: Point-light bloom (threshold luma > 0.82, sigma ~3 px) & dark-side blue-violet fringing (10-20%)
-            float yCurrPre = dot(colLin, float3(0.2126, 0.7152, 0.0722)) * exposureBias;
-            float yBloomPre = dot(bloomMeanLin, float3(0.2126, 0.7152, 0.0722)) * exposureBias;
+            float effExpGain = (flashActive > 0.5) ? mix(1.0, exposureBias, 0.55) : exposureBias;
+
+            // STEP 6: Point-light bloom (threshold luma > 0.82, sigma ~3 px) & dark-side blue-violet fringing
+            float yCurrPre = dot(colLin, float3(0.2126, 0.7152, 0.0722)) * effExpGain;
+            float yBloomPre = dot(bloomMeanLin, float3(0.2126, 0.7152, 0.0722)) * effExpGain;
             float hiEx = clamp((yBloomPre - bloomThreshold) / max(0.10, 1.0 - bloomThreshold), 0.0, 1.5);
             colLin += float3(1.0, 0.98, 1.04) * (hiEx * highlightBloom);
 
@@ -202,8 +203,7 @@ object DigicamAgslShader {
             colLin = max(float3(0.0), colLin - float3(blackClip)) * invBlackSpan;
             meanLin = max(float3(0.0), meanLin - float3(blackClip)) * invBlackSpan;
 
-            // STEP 3.2: Pre-clip exposure gain 1.4-1.8x (moderated when Xenon flash is enabled)
-            float effExpGain = (flashActive > 0.5) ? mix(1.0, exposureBias, 0.55) : exposureBias;
+            // STEP 3.2: Pre-clip exposure gain (moderated when Xenon flash is enabled)
             colLin *= effExpGain;
             meanLin *= effExpGain;
 
@@ -223,8 +223,8 @@ object DigicamAgslShader {
             meanMat.g = max(0.0, dot(row1, meanLin) * wbGains.g);
             meanMat.b = max(0.0, dot(row2, meanLin) * wbGains.b);
 
-            // STEP 3.4: White clip 0.72-0.82 (per mode). When 2+ channels clip, desaturate toward white.
-            float invWhite = 1.0 / clamp(whiteClip, 0.72, 0.82);
+            // STEP 3.4: White clip (per mode). When 2+ channels clip, desaturate toward white.
+            float invWhite = 1.0 / clamp(whiteClip, 0.72, 0.96);
             ccdLin *= invWhite;
             meanMat = clamp(meanMat * invWhite, float3(0.0), float3(1.0));
 
@@ -270,12 +270,13 @@ object DigicamAgslShader {
             yToned = clamp(yWithRead, 0.0, 1.0);
 
             float2 quarterCoord = fragCoord / max(4.0, pixelGridStep * 4.0);
-            float nCb = bilinearNoise(quarterCoord, float2(17.0, 31.0)) * chromaBlotch * (0.55 + 0.45 * shMask);
-            float nCr = bilinearNoise(quarterCoord, float2(73.0, 89.0)) * chromaBlotch * (0.55 + 0.45 * shMask);
+            float chromaFloorWeight = (0.55 + 0.45 * shMask) * (1.0 - twoChanClip * 0.9);
+            float nCb = bilinearNoise(quarterCoord, float2(17.0, 31.0)) * chromaBlotch * chromaFloorWeight;
+            float nCr = bilinearNoise(quarterCoord, float2(73.0, 89.0)) * chromaBlotch * chromaFloorWeight;
             cb += nCb;
             cr += nCr;
 
-            // STEP 4.3 & STEP 5: Smeary NR after the noise step + Luma USM (radius 1-1.5 px at internal res, ~40% reduced halo)
+            // STEP 4.3 & STEP 5: Smeary NR after the noise step + Luma USM
             float dY = yToned - yMeanToned;
             if (abs(dY) < 0.085) {
                 float t = 1.0 - (abs(dY) / 0.085);
@@ -305,6 +306,7 @@ object DigicamAgslShader {
         linearTonemapActive: Boolean = false
     ): androidx.compose.ui.graphics.RenderEffect? {
         val spec = persona.ispSpec
+        val strength = tuning.intensity.coerceIn(0f, 1.25f)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && widthPx > 10f && heightPx > 10f) {
             val agslEffect = runCatching {
@@ -315,55 +317,53 @@ object DigicamAgslShader {
                 shader.setFloatUniform("row1", m[3], m[4], m[5])
                 shader.setFloatUniform("row2", m[6], m[7], m[8])
                 shader.setFloatUniform("wbGains", spec.wbGainR, spec.wbGainG, spec.wbGainB)
-                shader.setFloatUniform("satBoost", spec.saturationBoost)
-                val effShadow = if (tuning.xenonFlashEnabled) {
+                shader.setFloatUniform("satBoost", 1f + (spec.saturationBoost - 1f) * strength)
+                val effShadow = ((if (tuning.xenonFlashEnabled) {
                     (spec.shadowRollOff + 0.04f).coerceAtMost(0.45f)
                 } else {
                     spec.shadowRollOff
-                }
-                val effShoulder = if (tuning.xenonFlashEnabled) {
-                    (spec.highlightShoulder * 0.97f).coerceAtLeast(0.70f)
-                } else {
-                    spec.highlightShoulder
-                }
-                val effContrast = if (tuning.xenonFlashEnabled) {
+                }) * strength).coerceIn(0f, 0.45f)
+                val effContrast = ((if (tuning.xenonFlashEnabled) {
                     (spec.toneContrast + 0.03f).coerceAtMost(0.52f)
                 } else {
                     spec.toneContrast
-                }
+                }) * strength).coerceIn(0f, 0.52f)
+                val effGamma = 1f + (spec.midtoneGamma - 1f) * strength
                 shader.setFloatUniform("shadowRollOff", effShadow)
-                shader.setFloatUniform("highlightShoulder", effShoulder)
-                shader.setFloatUniform("invGamma", 1f / spec.midtoneGamma.coerceIn(0.75f, 1.35f))
+                shader.setFloatUniform("invGamma", 1f / effGamma.coerceIn(0.75f, 1.35f))
                 shader.setFloatUniform("toneContrast", effContrast)
                 shader.setFloatUniform(
                     "deClarity",
-                    if (tuning.useFullSensorResolution) spec.deClaritySoftness * 0.25f else spec.deClaritySoftness
+                    (if (tuning.useFullSensorResolution) spec.deClaritySoftness * 0.25f else spec.deClaritySoftness) * strength
                 )
                 shader.setFloatUniform("usmRadiusPx", spec.usmRadiusPx)
-                shader.setFloatUniform("usmCrisp", spec.usmCrispness * tuning.edgeHaloUsmMultiplier)
-                shader.setFloatUniform("usmHaloCap", spec.usmHaloLimit * tuning.edgeHaloUsmMultiplier)
-                shader.setFloatUniform("highlightBloom", spec.highlightBloomAmount * tuning.bloomAndSmearMultiplier)
+                shader.setFloatUniform("usmCrisp", spec.usmCrispness * tuning.edgeHaloUsmMultiplier * strength)
+                shader.setFloatUniform("usmHaloCap", spec.usmHaloLimit * tuning.edgeHaloUsmMultiplier * strength)
+                shader.setFloatUniform("highlightBloom", spec.highlightBloomAmount * tuning.bloomAndSmearMultiplier * strength)
                 shader.setFloatUniform("bloomThreshold", spec.pointLightBloomThreshold)
-                shader.setFloatUniform("blueVioletFringe", spec.blueVioletFringeStrength * tuning.chromaticAberrationMultiplier)
-                shader.setFloatUniform("fineGrain", spec.fineLumaGrain * tuning.ccdNoiseMultiplier)
-                shader.setFloatUniform("chromaBlotch", spec.shadowChromaSpeckle * tuning.ccdNoiseMultiplier)
+                shader.setFloatUniform("blueVioletFringe", spec.blueVioletFringeStrength * tuning.chromaticAberrationMultiplier * strength)
+                shader.setFloatUniform("fineGrain", spec.fineLumaGrain * tuning.ccdNoiseMultiplier * strength)
+                shader.setFloatUniform("chromaBlotch", spec.shadowChromaSpeckle * tuning.ccdNoiseMultiplier * strength)
                 shader.setFloatUniform(
                     "cornerSoftness",
-                    if (tuning.useFullSensorResolution) spec.cornerSoftness * 0.35f else spec.cornerSoftness
+                    (if (tuning.useFullSensorResolution) spec.cornerSoftness * 0.35f else spec.cornerSoftness) * strength
                 )
-                shader.setFloatUniform("caKr", spec.caKr * tuning.chromaticAberrationMultiplier)
-                shader.setFloatUniform("caKb", spec.caKb * tuning.chromaticAberrationMultiplier)
-                shader.setFloatUniform("barrelK", spec.barrelDistortion)
-                shader.setFloatUniform("vignetteWeight", spec.lensVignette)
-                shader.setFloatUniform("exposureBias", spec.exposureBiasGain)
-                shader.setFloatUniform("shadowCyanGreen", spec.shadowCyanGreenTint)
-                shader.setFloatUniform("highlightMagenta", spec.highlightMagentaTilt)
-                shader.setFloatUniform("sensorLongEdge", if (tuning.useFullSensorResolution) 4096f else spec.sensorLongEdgePx.toFloat())
+                shader.setFloatUniform("caKr", spec.caKr * tuning.chromaticAberrationMultiplier * strength)
+                shader.setFloatUniform("caKb", spec.caKb * tuning.chromaticAberrationMultiplier * strength)
+                shader.setFloatUniform("barrelK", spec.barrelDistortion * strength)
+                shader.setFloatUniform("vignetteWeight", spec.lensVignette * strength)
+                shader.setFloatUniform("exposureBias", 1f + (spec.exposureBiasGain - 1f) * strength)
+                shader.setFloatUniform("shadowCyanGreen", spec.shadowCyanGreenTint * strength)
+                shader.setFloatUniform("highlightMagenta", spec.highlightMagentaTilt * strength)
+                shader.setFloatUniform(
+                    "sensorLongEdge",
+                    if (tuning.useFullSensorResolution) 4096f else (spec.sensorLongEdgePx * tuning.sensorPitchMultiplier).coerceIn(480f, 2048f)
+                )
                 shader.setFloatUniform("flashActive", if (tuning.xenonFlashEnabled) 1f else 0f)
                 shader.setFloatUniform("linearTonemapActive", if (linearTonemapActive) 1f else 0f)
-                shader.setFloatUniform("blackClip", spec.blackClipLinear)
-                shader.setFloatUniform("whiteClip", spec.whiteClipLinear)
-                shader.setFloatUniform("sigmaLumaFloor", spec.sigmaLumaFloor * tuning.ccdNoiseMultiplier)
+                shader.setFloatUniform("blackClip", (spec.blackClipLinear * strength).coerceIn(0f, 0.055f))
+                shader.setFloatUniform("whiteClip", (1f - (1f - spec.whiteClipLinear.coerceIn(0.72f, 0.82f)) * strength).coerceIn(0.72f, 0.96f))
+                shader.setFloatUniform("sigmaLumaFloor", spec.sigmaLumaFloor * tuning.ccdNoiseMultiplier * strength)
 
                 RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
             }.getOrNull()
@@ -374,8 +374,8 @@ object DigicamAgslShader {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             return runCatching {
                 val m = spec.colorMatrix3x3
-                val c = 1f + 0.28f * spec.toneContrast
-                val offset = (-spec.shadowRollOff * 52f)
+                val c = 1f + 0.28f * spec.toneContrast * strength
+                val offset = (-spec.shadowRollOff * strength * 52f)
                 val cm = ColorMatrix(
                     floatArrayOf(
                         m[0] * spec.wbGainR * c, m[1] * spec.wbGainR * c, m[2] * spec.wbGainR * c, 0f, offset,

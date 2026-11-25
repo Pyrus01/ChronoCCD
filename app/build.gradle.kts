@@ -1,8 +1,30 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
-  alias(libs.plugins.kotlin.serialization)
 }
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+  if (keystorePropsFile.isFile) {
+    keystorePropsFile.inputStream().use { load(it) }
+  }
+}
+
+val releaseKeystorePath: String? =
+  System.getenv("CHRONOCCD_KEYSTORE_PATH") ?: keystoreProps.getProperty("storeFile")
+val releaseStorePassword: String? =
+  System.getenv("CHRONOCCD_KEYSTORE_PASSWORD") ?: keystoreProps.getProperty("storePassword")
+val releaseKeyAlias: String? =
+  System.getenv("CHRONOCCD_KEY_ALIAS") ?: keystoreProps.getProperty("keyAlias")
+val releaseKeyPassword: String? =
+  System.getenv("CHRONOCCD_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword")
+val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+  !releaseStorePassword.isNullOrBlank() &&
+  !releaseKeyAlias.isNullOrBlank() &&
+  !releaseKeyPassword.isNullOrBlank() &&
+  rootProject.file(releaseKeystorePath).isFile
 
 android {
   namespace = "com.chronoccd.studio"
@@ -11,15 +33,32 @@ android {
     applicationId = "com.chronoccd.studio"
     minSdk = 26
     targetSdk = 36
-    versionCode = 12
-    versionName = "0.12"
+    versionCode = 13
+    versionName = "0.13"
+  }
+
+  signingConfigs {
+    if (hasReleaseSigning) {
+      create("release") {
+        storeFile = rootProject.file(releaseKeystorePath!!)
+        storePassword = releaseStorePassword
+        keyAlias = releaseKeyAlias
+        keyPassword = releaseKeyPassword
+        enableV2Signing = true
+        enableV3Signing = true
+      }
+    }
   }
 
   buildTypes {
     release {
       isMinifyEnabled = true
       isShrinkResources = true
-      signingConfig = signingConfigs.getByName("debug")
+      signingConfig = if (hasReleaseSigning) {
+        signingConfigs.getByName("release")
+      } else {
+        signingConfigs.getByName("debug")
+      }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
@@ -55,13 +94,12 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.activity.compose)
   implementation(libs.kotlinx.coroutines.android)
-  implementation(libs.kotlinx.serialization.json)
 
   // Arch Components
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
 
-  // Compose & Material 3 Expressive (from Google Health project)
+  // Compose & Material 3 Expressive
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)
   implementation(libs.androidx.compose.ui.tooling.preview)

@@ -3,6 +3,7 @@ package com.chronoccd.studio
 import com.chronoccd.studio.data.NostalgicDigicamCatalog
 import com.chronoccd.studio.data.TimestampConfig
 import com.chronoccd.studio.data.TimestampFormat
+import com.chronoccd.studio.isp.DigicamIspPipeline
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -29,7 +30,6 @@ class DigicamIspPipelineTest {
             assertTrue(camera.ispSpec.sigmaLumaFloor in 0.014f..0.030f)
             assertTrue(camera.ispSpec.shadowChromaSpeckle in 0.025f..0.045f)
         }
-        // Verify each mode has its own distinct internal resolution, sharpening, noise floors, and JPEG quality
         assertEquals(5, NostalgicDigicamCatalog.map { it.ispSpec.sensorLongEdgePx }.toSet().size)
         assertEquals(5, NostalgicDigicamCatalog.map { it.ispSpec.usmCrispness }.toSet().size)
         assertEquals(5, NostalgicDigicamCatalog.map { it.ispSpec.jpegQuality }.toSet().size)
@@ -98,5 +98,73 @@ class DigicamIspPipelineTest {
         val mutatedMatrix = baseSpec.colorMatrix3x3.copyOf().also { it[0] += 0.05f }
         val differentSpec = baseSpec.copy(colorMatrix3x3 = mutatedMatrix)
         assertNotEquals(baseSpec, differentSpec)
+    }
+
+    @Test
+    fun workingDimensionsRespectHeapCapInBothPreviewAndExport() {
+        val lowRamHeapBytes = 192L * 1024L * 1024L // 192 MB Java heap
+        val maxSafe = DigicamIspPipeline.computeMaxSafePixels(lowRamHeapBytes)
+
+        val (prevW, prevH) = DigicamIspPipeline.computeWorkingDimensions(
+            srcW = 4032,
+            srcH = 3024,
+            specLongEdgePx = 1600,
+            sensorPitchMultiplier = 1f,
+            useFullSensorResolution = true,
+            isPreviewMode = true,
+            maxHeapBytes = lowRamHeapBytes
+        )
+        assertTrue(prevW % 2 == 0 && prevH % 2 == 0)
+        assertTrue(prevW.toLong() * prevH.toLong() <= maxSafe)
+
+        val (expW, expH) = DigicamIspPipeline.computeWorkingDimensions(
+            srcW = 8160,
+            srcH = 6120,
+            specLongEdgePx = 1600,
+            sensorPitchMultiplier = 1f,
+            useFullSensorResolution = true,
+            isPreviewMode = false,
+            maxHeapBytes = lowRamHeapBytes
+        )
+        assertTrue(expW % 2 == 0 && expH % 2 == 0)
+        assertTrue(expW.toLong() * expH.toLong() <= maxSafe)
+    }
+
+    @Test
+    fun finalUpscaleCapsExtremePanoramaAspectRatio() {
+        val heapBytes = 512L * 1024L * 1024L
+        // 10:1 stitched panorama at retro internal size (1600x160)
+        val (outW, outH) = DigicamIspPipeline.computeFinalUpscaleDimensions(
+            sensorW = 1600,
+            sensorH = 160,
+            maxHeapBytes = heapBytes
+        )
+        assertTrue(outW <= 2560)
+        assertTrue(outW % 2 == 0 && outH % 2 == 0)
+
+        // Standard 4:3 VGA (640x480) still upscales cleanly to 1440x1080
+        val (stdW, stdH) = DigicamIspPipeline.computeFinalUpscaleDimensions(
+            sensorW = 640,
+            sensorH = 480,
+            maxHeapBytes = heapBytes
+        )
+        assertEquals(1440, stdW)
+        assertEquals(1080, stdH)
+    }
+
+    @Test
+    fun linearToSrgbByteLutIsAccurateAndMonotonic() {
+        assertEquals(0, DigicamIspPipeline.encodeLinearByteToSrgb(0))
+        assertEquals(255, DigicamIspPipeline.encodeLinearByteToSrgb(255))
+        // Mid linear (~0.214 -> sRGB ~0.50 -> ~127)
+        val midSrgb = DigicamIspPipeline.encodeLinearByteToSrgb(55)
+        assertTrue(midSrgb in 125..131)
+
+        var prev = -1
+        for (i in 0..255) {
+            val cur = DigicamIspPipeline.encodeLinearByteToSrgb(i)
+            assertTrue("Non-monotonic at $i: $cur < $prev", cur >= prev)
+            prev = cur
+        }
     }
 }

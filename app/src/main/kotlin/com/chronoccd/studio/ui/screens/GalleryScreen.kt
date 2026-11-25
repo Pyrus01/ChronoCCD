@@ -1,6 +1,12 @@
 package com.chronoccd.studio.ui.screens
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -41,8 +47,6 @@ import androidx.compose.material3.MaterialTheme.colorScheme
 import androidx.compose.material3.MaterialTheme.typography
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -186,8 +190,21 @@ fun GalleryScreen(
             }
         } else {
             items(uiState.capturedRoll, key = { it.id }) { item ->
-                val decodedBmp = remember(item.filePath) {
-                    runCatching { BitmapFactory.decodeFile(item.filePath) }.getOrNull()
+                val decodedBmp by produceState<Bitmap?>(initialValue = null, key1 = item.filePath) {
+                    value = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeFile(item.filePath, bounds)
+                            var sample = 1
+                            while (bounds.outWidth / sample > 1080 || bounds.outHeight / sample > 1080) {
+                                sample *= 2
+                            }
+                            BitmapFactory.decodeFile(
+                                item.filePath,
+                                BitmapFactory.Options().apply { inSampleSize = sample }
+                            )
+                        }.getOrNull()
+                    }
                 }
                 Card(
                     shape = RoundedCornerShape(28.dp),
@@ -201,7 +218,8 @@ fun GalleryScreen(
                             .fillMaxWidth()
                             .padding(16.dp)
                     ) {
-                        if (decodedBmp != null) {
+                        val bmp = decodedBmp
+                        if (bmp != null) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -210,7 +228,7 @@ fun GalleryScreen(
                                     .background(Color.Black)
                             ) {
                                 Image(
-                                    bitmap = decodedBmp.asImageBitmap(),
+                                    bitmap = bmp.asImageBitmap(),
                                     contentDescription = item.personaDisplayName,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()

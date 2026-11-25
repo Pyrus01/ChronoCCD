@@ -259,7 +259,6 @@ fun IspLabSettingsScreen(
                     Spacer(Modifier.height(14.dp))
 
                     ListItem(
-                        headlineContent = { Text("Sync Theme with Active 2000s Camera") },
                         supportingContent = {
                             Text("Dynamically shifts MaterialKolor SPEC_2025 palette to ${persona.shortCode}")
                         },
@@ -279,7 +278,9 @@ fun IspLabSettingsScreen(
                         },
                         colors = CustomColors.listItemColors,
                         modifier = Modifier.clip(RoundedCornerShape(20.dp))
-                    )
+                    ) {
+                        Text("Sync Theme with Active 2000s Camera")
+                    }
 
                     Spacer(Modifier.height(14.dp))
 
@@ -368,7 +369,6 @@ fun IspLabSettingsScreen(
                     Spacer(Modifier.height(12.dp))
 
                     ListItem(
-                        headlineContent = { Text("AMOLED Pure Black Mode") },
                         supportingContent = {
                             Text("Uses MaterialKolor SPEC_2021 pitch-black surfaces in dark theme")
                         },
@@ -381,7 +381,9 @@ fun IspLabSettingsScreen(
                         },
                         colors = CustomColors.listItemColors,
                         modifier = Modifier.clip(RoundedCornerShape(20.dp))
-                    )
+                    ) {
+                        Text("AMOLED Pure Black Mode")
+                    }
                 }
             }
         }

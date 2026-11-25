@@ -108,22 +108,24 @@ val surfaceContainerHighDark = Color(0xFF252B28)
 val surfaceContainerHighestDark = Color(0xFF303633)
 
 object CustomColors {
-    var black = false
-
     val topBarColors: TopAppBarColors
-        @Composable get() =
-            TopAppBarDefaults.topAppBarColors(
-                containerColor = if (!black) colorScheme.surfaceContainer else colorScheme.surface,
-                scrolledContainerColor = if (!black) colorScheme.surfaceContainerHigh else colorScheme.surface
+        @Composable get() {
+            val isBlack = LocalBlackTheme.current
+            return TopAppBarDefaults.topAppBarColors(
+                containerColor = if (!isBlack) colorScheme.surfaceContainer else colorScheme.surface,
+                scrolledContainerColor = if (!isBlack) colorScheme.surfaceContainerHigh else colorScheme.surface
             )
+        }
 
     @OptIn(ExperimentalMaterial3ExpressiveApi::class)
     val listItemColors: ListItemColors
-        @Composable get() =
-            ListItemDefaults.segmentedColors(
-                containerColor = if (!black) colorScheme.surfaceBright else colorScheme.surfaceContainerHigh,
-                disabledContainerColor = if (!black) colorScheme.surfaceBright else colorScheme.surfaceContainerHigh,
+        @Composable get() {
+            val isBlack = LocalBlackTheme.current
+            return ListItemDefaults.segmentedColors(
+                containerColor = if (!isBlack) colorScheme.surfaceBright else colorScheme.surfaceContainerHigh,
+                disabledContainerColor = if (!isBlack) colorScheme.surfaceBright else colorScheme.surfaceContainerHigh,
             )
+        }
 
     val switchColors: SwitchColors
         @Composable get() = SwitchDefaults.colors(

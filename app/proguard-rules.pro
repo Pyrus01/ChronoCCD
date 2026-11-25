@@ -1,24 +1,5 @@
-# Keep Kotlinx Serialization models
+# ChronoCCD ProGuard / R8 rules
 -keepattributes *Annotation*, InnerClasses
--dontnote kotlinx.serialization.**
--keepclassmembers class * {
-    *** Companion;
-}
--keepclasseswithmembers class * {
-    kotlinx.serialization.KSerializer serializer(...);
-}
--keep,allowobfuscation,allowshrinking class * {
-    <fields>;
-}
 
-# Keep ChronoCCD models & ISP data classes
--keep class com.chronoccd.studio.data.** { *; }
--keep class com.chronoccd.studio.isp.** { *; }
-
-# Compose & MaterialKolor rules
--keep class com.materialkolor.** { *; }
+# MaterialKolor runtime reflection/internals
 -dontwarn com.materialkolor.**
-
-# Health Connect SDK
--keep class androidx.health.connect.** { *; }
--dontwarn androidx.health.connect.**

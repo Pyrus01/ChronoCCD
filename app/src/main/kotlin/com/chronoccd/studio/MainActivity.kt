@@ -11,17 +11,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.chronoccd.studio.ui.ChronoCCDAppRoot
+import com.chronoccd.studio.ui.SharedImageEvent
 
 class MainActivity : ComponentActivity() {
-    private var sharedImageUri by mutableStateOf<Uri?>(null)
+    private var sharedImageSeq = 0L
+    private var sharedImageEvent by mutableStateOf<SharedImageEvent?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        sharedImageUri = extractSharedImageUri(intent)
+        extractSharedImageUri(intent)?.let { uri ->
+            sharedImageEvent = SharedImageEvent(uri = uri, seq = ++sharedImageSeq)
+        }
 
         setContent {
-            ChronoCCDAppRoot(initialSharedImageUri = sharedImageUri)
+            ChronoCCDAppRoot(
+                sharedImageEvent = sharedImageEvent,
+                onSharedImageConsumed = { sharedImageEvent = null }
+            )
         }
     }
 
@@ -29,7 +36,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         extractSharedImageUri(intent)?.let { uri ->
-            sharedImageUri = uri
+            sharedImageEvent = SharedImageEvent(uri = uri, seq = ++sharedImageSeq)
         }
     }
 

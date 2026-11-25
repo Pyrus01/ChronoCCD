@@ -3,10 +3,14 @@ package com.chronoccd.studio.isp
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.os.Build
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import com.chronoccd.studio.data.DigicamPersona
 import com.chronoccd.studio.data.IspUserTuning
 import com.chronoccd.studio.data.TimestampConfig
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CancellationException
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
@@ -42,21 +46,13 @@ data class IspProcessedResult(
  * peak Java heap footprint:
  * 1. Capture high-res still -> Optical Low-Pass Filter (OLPF) -> Downsample to per-mode internal size
  *    (VGA 640x480, 0.8MP 960x720, 1.3MP 1280x960, 2MP 1600x1200, or 4MP 2048x1536),
- *    or preserve crisp full sensor resolution (capped to safe heap limits).
- * 2. Run the ENTIRE chain at that internal size:
- *    - Linear space conversion
- *    - Compact lens physics (barrel distortion, inline 5-tap corner softness, lateral CA, vignette / Xenon flash)
- *    - Light-starved 8-10 stop CCD dynamic range, early highlight clip, bloom & vertical smear
- *    - Signal-dependent shot noise + AWB + per-camera 3x3 matrix + channel crosstalk
- *    - Punchy SOOC S-curve tone mapping + constant read noise floor
- *    - Smeary in-camera noise reduction
- *    - Per-mode Luma Unsharp Mask sharpening with capped edge halos
- *    - 4:2:0 chroma subsampling streamed 2 rows at a time
- *    - Classic 7-segment quartz date stamp imprinted at internal sensor size
- *    - Actual JPEG encode/decode round-trip at per-mode quality (58..86) in retro modes
- * 3. Upscale to 1080p with Lanczos-3 filtering ONLY on final export.
+ *    or preserve crisp full sensor resolution (heap-guarded in both preview and export modes).
+ * 2. Run the ENTIRE chain at that internal size with cooperative cancellation between stages.
+ * 3. Upscale to 1080p (capped for extreme panoramic aspect ratios) with Lanczos-3 ONLY on final export.
  */
 object DigicamIspPipeline {
+
+    private const val MAX_LANCZOS_OUTPUT_LONG_EDGE = 2560
 
     private val SRGB_TO_LINEAR = FloatArray(256) { i ->
         val s = i / 255f
@@ -77,27 +73,113 @@ object DigicamIspPipeline {
 
     private val ispLock = Any()
 
+    internal fun encodeLinearByteToSrgb(linearByte: Int): Int =
+        LINEAR_TO_SRGB_BYTE[linearByte.coerceIn(0, 255)]
+
+    internal fun computeMaxSafePixels(maxHeapBytes: Long): Long =
+        ((maxHeapBytes.toDouble() * 0.45) / (6.5 * 4.0)).toLong().coerceAtLeast(1_500_000L)
+
+    internal fun computeWorkingDimensions(
+        srcW: Int,
+        srcH: Int,
+        specLongEdgePx: Int,
+        sensorPitchMultiplier: Float,
+        useFullSensorResolution: Boolean,
+        isPreviewMode: Boolean,
+        maxHeapBytes: Long = Runtime.getRuntime().maxMemory()
+    ): Pair<Int, Int> {
+        val safeW = srcW.coerceAtLeast(2)
+        val safeH = srcH.coerceAtLeast(2)
+        val maxSafePixels = computeMaxSafePixels(maxHeapBytes)
+
+        var targetScale = if (useFullSensorResolution) {
+            val maxLongEdge = if (isPreviewMode) 2560 else 3840
+            if (max(safeW, safeH) > maxLongEdge) {
+                maxLongEdge.toFloat() / max(safeW, safeH).toFloat()
+            } else {
+                1f
+            }
+        } else {
+            val internalLongEdge = (specLongEdgePx * sensorPitchMultiplier)
+                .roundToInt()
+                .coerceIn(480, 2048)
+            internalLongEdge.toFloat() / max(safeW, safeH).toFloat()
+        }
+
+        // Apply heap guard in both preview and export modes to prevent OOM on low-RAM devices
+        val scaledPixels = (safeW * targetScale).toDouble() * (safeH * targetScale).toDouble()
+        if (scaledPixels > maxSafePixels.toDouble()) {
+            val memScale = sqrt(maxSafePixels.toDouble() / scaledPixels).toFloat()
+            targetScale *= memScale
+        }
+
+        val minDim = if (useFullSensorResolution) 2 else 64
+        val w = (((safeW * targetScale).roundToInt().coerceAtLeast(minDim)) / 2) * 2
+        val h = (((safeH * targetScale).roundToInt().coerceAtLeast(minDim)) / 2) * 2
+        return w.coerceAtLeast(2) to h.coerceAtLeast(2)
+    }
+
+    internal fun computeFinalUpscaleDimensions(
+        sensorW: Int,
+        sensorH: Int,
+        maxHeapBytes: Long = Runtime.getRuntime().maxMemory()
+    ): Pair<Int, Int> {
+        val targetShortEdge = 1080
+        val shortEdge = min(sensorW, sensorH).coerceAtLeast(1)
+        var finalScale = targetShortEdge.toFloat() / shortEdge.toFloat()
+
+        // Guard extreme panoramic / tall aspect ratios from blowing up Lanczos-3 memory
+        val longEdge = max(sensorW, sensorH).coerceAtLeast(1)
+        if (longEdge * finalScale > MAX_LANCZOS_OUTPUT_LONG_EDGE) {
+            finalScale = MAX_LANCZOS_OUTPUT_LONG_EDGE.toFloat() / longEdge.toFloat()
+        }
+
+        val maxSafePixels = computeMaxSafePixels(maxHeapBytes)
+        val scaledPixels = (sensorW * finalScale).toDouble() * (sensorH * finalScale).toDouble()
+        if (scaledPixels > maxSafePixels.toDouble()) {
+            finalScale *= sqrt(maxSafePixels.toDouble() / scaledPixels).toFloat()
+        }
+
+        val outW = (((sensorW * finalScale).roundToInt().coerceAtLeast(64)) / 2) * 2
+        val outH = (((sensorH * finalScale).roundToInt().coerceAtLeast(64)) / 2) * 2
+        return outW.coerceAtLeast(2) to outH.coerceAtLeast(2)
+    }
+
     /**
      * Converts a linear-tonemap bitmap into display-ready sRGB row-by-row with minimal heap usage.
      */
     fun encodeLinearBitmapToSrgb(source: Bitmap): Bitmap {
-        val w = source.width.coerceAtLeast(1)
-        val h = source.height.coerceAtLeast(1)
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val row = IntArray(w)
-        for (y in 0 until h) {
-            source.getPixels(row, 0, w, 0, y, w, 1)
-            for (x in 0 until w) {
-                val c = row[x]
-                val a = c and 0xFF000000.toInt()
-                val r = LINEAR_TO_SRGB_BYTE[(c ushr 16) and 0xFF]
-                val g = LINEAR_TO_SRGB_BYTE[(c ushr 8) and 0xFF]
-                val b = LINEAR_TO_SRGB_BYTE[c and 0xFF]
-                row[x] = a or (r shl 16) or (g shl 8) or b
-            }
-            out.setPixels(row, 0, w, 0, y, w, 1)
+        require(!source.isRecycled) { "Cannot encode recycled bitmap" }
+        val readable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            source.config == Bitmap.Config.HARDWARE
+        ) {
+            source.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            source
         }
-        return out
+        try {
+            val w = readable.width.coerceAtLeast(1)
+            val h = readable.height.coerceAtLeast(1)
+            val out = createBitmap(w, h)
+            val row = IntArray(w)
+            for (y in 0 until h) {
+                readable.getPixels(row, 0, w, 0, y, w, 1)
+                for (x in 0 until w) {
+                    val c = row[x]
+                    val a = c and 0xFF000000.toInt()
+                    val r = LINEAR_TO_SRGB_BYTE[(c ushr 16) and 0xFF]
+                    val g = LINEAR_TO_SRGB_BYTE[(c ushr 8) and 0xFF]
+                    val b = LINEAR_TO_SRGB_BYTE[c and 0xFF]
+                    row[x] = a or (r shl 16) or (g shl 8) or b
+                }
+                out.setPixels(row, 0, w, 0, y, w, 1)
+            }
+            return out
+        } finally {
+            if (readable !== source && !readable.isRecycled) {
+                readable.recycle()
+            }
+        }
     }
 
     fun processBitmap(
@@ -106,50 +188,39 @@ object DigicamIspPipeline {
         tuning: IspUserTuning,
         timestampConfig: TimestampConfig,
         isPreviewMode: Boolean = false,
-        linearTonemapActive: Boolean = false
+        linearTonemapActive: Boolean = false,
+        isCancelled: () -> Boolean = { false }
     ): IspProcessedResult = synchronized(ispLock) {
+        fun checkCancelled() {
+            if (isCancelled() || Thread.currentThread().isInterrupted) {
+                throw CancellationException("ISP pass cancelled")
+            }
+        }
+
+        checkCancelled()
         val startNs = System.nanoTime()
         val spec = persona.ispSpec
         val strength = tuning.intensity.coerceIn(0f, 1.25f)
 
         val srcW = source.width.coerceAtLeast(2)
         val srcH = source.height.coerceAtLeast(2)
+        val maxHeapBytes = Runtime.getRuntime().maxMemory()
 
-        // Step 1: Determine Internal Resolution:
-        // Either crisp full sensor resolution (heap-guarded) or each mode's predetermined resolution
-        val sensorW: Int
-        val sensorH: Int
-        if (tuning.useFullSensorResolution) {
-            val maxLongEdge = if (isPreviewMode) 2560 else 3840
-            var targetScale = if (max(srcW, srcH) > maxLongEdge) {
-                maxLongEdge.toFloat() / max(srcW, srcH).toFloat()
-            } else {
-                1f
-            }
-            if (!isPreviewMode) {
-                val maxHeapBytes = Runtime.getRuntime().maxMemory().toDouble()
-                val maxSafePixels = ((maxHeapBytes * 0.45) / (6.5 * 4.0)).toLong().coerceAtLeast(1_500_000L)
-                val scaledPixels = (srcW * targetScale).toDouble() * (srcH * targetScale).toDouble()
-                if (scaledPixels > maxSafePixels.toDouble()) {
-                    val memScale = sqrt(maxSafePixels.toDouble() / scaledPixels).toFloat()
-                    targetScale *= memScale
-                }
-            }
-            sensorW = (((srcW * targetScale).roundToInt().coerceAtLeast(2)) / 2) * 2
-            sensorH = (((srcH * targetScale).roundToInt().coerceAtLeast(2)) / 2) * 2
-        } else {
-            val internalLongEdge = (spec.sensorLongEdgePx * tuning.sensorPitchMultiplier)
-                .roundToInt()
-                .coerceIn(480, 2048)
-            val internalScale = internalLongEdge.toFloat() / max(srcW, srcH).toFloat()
-            sensorW = (((srcW * internalScale).roundToInt().coerceAtLeast(64)) / 2) * 2
-            sensorH = (((srcH * internalScale).roundToInt().coerceAtLeast(64)) / 2) * 2
-        }
+        // Step 1: Determine Internal Resolution (heap-guarded for both preview and export)
+        val (sensorW, sensorH) = computeWorkingDimensions(
+            srcW = srcW,
+            srcH = srcH,
+            specLongEdgePx = spec.sensorLongEdgePx,
+            sensorPitchMultiplier = tuning.sensorPitchMultiplier,
+            useFullSensorResolution = tuning.useFullSensorResolution,
+            isPreviewMode = isPreviewMode,
+            maxHeapBytes = maxHeapBytes
+        )
 
         // Multi-step pre-downsample so high-res phone detail is cleanly filtered before hitting the CCD grid
         val sensorBitmap = if (tuning.useFullSensorResolution) {
             if (source.width != sensorW || source.height != sensorH) {
-                Bitmap.createScaledBitmap(source, sensorW, sensorH, true)
+                source.scale(sensorW, sensorH)
             } else {
                 source
             }
@@ -157,11 +228,11 @@ object DigicamIspPipeline {
             val preW = min(srcW, sensorW * 2).coerceAtLeast(sensorW)
             val preH = min(srcH, sensorH * 2).coerceAtLeast(sensorH)
             val preBitmap = if (preW < srcW || preH < srcH) {
-                Bitmap.createScaledBitmap(source, preW, preH, true)
+                source.scale(preW, preH)
             } else {
                 source
             }
-            val scaled = Bitmap.createScaledBitmap(preBitmap, sensorW, sensorH, true)
+            val scaled = preBitmap.scale(sensorW, sensorH)
             if (preBitmap !== source && preBitmap !== scaled) {
                 preBitmap.recycle()
             }
@@ -187,26 +258,31 @@ object DigicamIspPipeline {
         var sigPixelA = 0
         var sigPixelB = 0
 
-        for (y in 0 until sensorH) {
-            sensorBitmap.getPixels(rowPixels, 0, sensorW, 0, y, sensorW, 1)
-            val rowOffset = y * sensorW
-            for (x in 0 until sensorW) {
-                val c = rowPixels[x]
-                val idx = rowOffset + x
-                if (idx == sigIdxA) sigPixelA = c
-                if (idx == sigIdxB) sigPixelB = c
-                val rl = inputToLinearLut[(c ushr 16) and 0xFF]
-                val gl = inputToLinearLut[(c ushr 8) and 0xFF]
-                val bl = inputToLinearLut[c and 0xFF]
-                rLin[idx] = rl
-                gLin[idx] = gl
-                bLin[idx] = bl
-                totalLumaSum += (0.2126f * rl + 0.7152f * gl + 0.0722f * bl)
+        try {
+            for (y in 0 until sensorH) {
+                sensorBitmap.getPixels(rowPixels, 0, sensorW, 0, y, sensorW, 1)
+                val rowOffset = y * sensorW
+                for (x in 0 until sensorW) {
+                    val c = rowPixels[x]
+                    val idx = rowOffset + x
+                    if (idx == sigIdxA) sigPixelA = c
+                    if (idx == sigIdxB) sigPixelB = c
+                    val rl = inputToLinearLut[(c ushr 16) and 0xFF]
+                    val gl = inputToLinearLut[(c ushr 8) and 0xFF]
+                    val bl = inputToLinearLut[c and 0xFF]
+                    rLin[idx] = rl
+                    gLin[idx] = gl
+                    bLin[idx] = bl
+                    totalLumaSum += (0.2126f * rl + 0.7152f * gl + 0.0722f * bl)
+                }
+            }
+        } finally {
+            if (sensorBitmap !== source && !sensorBitmap.isRecycled) {
+                sensorBitmap.recycle()
             }
         }
-        if (sensorBitmap !== source) {
-            sensorBitmap.recycle()
-        }
+
+        checkCancelled()
 
         // STEP 2: Gaussian Low-Pass Filter (OLPF) in linear space (skipped in Full Sensor Resolution mode)
         // Reuse rLens as temporary scratch buffer so peak heap remains 6 planes.
@@ -216,6 +292,8 @@ object DigicamIspPipeline {
             gaussianBlurSeparable(gLin, sensorW, sensorH, olpfSigma, rLens, gLin)
             gaussianBlurSeparable(bLin, sensorW, sensorH, olpfSigma, rLens, bLin)
         }
+
+        checkCancelled()
 
         val meanSceneLuma = (totalLumaSum / numPixels.toDouble()).toFloat().coerceIn(0.02f, 0.95f)
         val lowLightIsoFactor = ((0.36f - meanSceneLuma) / 0.30f).coerceIn(0f, 1f)
@@ -234,10 +312,6 @@ object DigicamIspPipeline {
         val nrSmearScale = if (tuning.useFullSensorResolution) 0.22f else 1.0f
 
         // STEP 6: Lens Effects in Linear Space at Internal Size
-        // - Inline 5-tap cross corner softness (zero extra blur arrays)
-        // - Consistent barrel distortion in all modes
-        // - Lateral CA: R scale = 1 + k_r*r^2, B scale = 1 - k_b*r^2
-        // - Halved vignette strength or softened natural Xenon flash
         val cornerSoftWeight = (spec.cornerSoftness * cornerSoftScale * strength).coerceIn(0f, 0.45f)
         val cornerStepPx = cornerSigma.roundToInt().coerceAtLeast(1)
         val caMult = (tuning.chromaticAberrationMultiplier * strength).coerceIn(0f, 2.0f)
@@ -254,6 +328,10 @@ object DigicamIspPipeline {
         val maxY = sensorH - 1
         val flashActive = tuning.xenonFlashEnabled
 
+        // Compute effective pre-clip exposure gain once so bloom/fringe and exposure stay aligned
+        val baseExpGain = (1f + (spec.exposureBiasGain - 1f) * strength) * shotExposureDrift
+        val effExpGain = if (flashActive) 1f + (baseExpGain - 1f) * 0.55f else baseExpGain
+
         for (y in 0 until sensorH) {
             val ny = (y + 0.5f) * invH - 0.5f
             val nySq = ny * ny
@@ -261,16 +339,13 @@ object DigicamIspPipeline {
 
             for (x in 0 until sensorW) {
                 val nx = (x + 0.5f) * invW - 0.5f
-                // Normalized r^2 in [0.0, 1.0] from center (0,0) to corners (±0.5, ±0.5)
                 val rSq = 2f * (nx * nx + nySq)
                 val idx = rowOffset + x
 
-                // Consistent barrel distortion across all modes
                 val barrelScale = (1f + barrelK * rSq) * invBarrelNorm
                 val bxNorm = nx * barrelScale
                 val byNorm = ny * barrelScale
 
-                // STEP 6: Lateral CA: R scale = 1 + k_r*r^2, B scale = 1 - k_b*r^2 (k_r > 0, k_b > 0)
                 val rScale = 1f + kR * rSq
                 val bScale = 1f - kB * rSq
 
@@ -316,7 +391,6 @@ object DigicamIspPipeline {
                     g *= flashEnvelope
                     b *= flashEnvelope * (1.03f - 0.07f * flashFalloff)
                 } else {
-                    // STEP 6: Halved vignette strength
                     val vig = 1f - vignetteWeight * rSq.coerceIn(0f, 1f)
                     r *= vig
                     g *= vig
@@ -329,12 +403,14 @@ object DigicamIspPipeline {
             }
         }
 
+        checkCancelled()
+
         // Reuse rLin / gLin / bLin for lumaLin / highlightExcess / blurTmp (strict 6-plane ceiling)
         val lumaLin = rLin
         val highlightExcess = gLin
         val blurTmp = bLin
 
-        // STEP 6: Point-light bloom threshold luma > 0.82
+        // STEP 6: Point-light bloom threshold luma > 0.82 (using flash-aware effExpGain)
         val bloomThreshold = spec.pointLightBloomThreshold.coerceIn(0.75f, 0.90f)
         val invBloomSpan = 1f / (1f - bloomThreshold).coerceAtLeast(0.10f)
         val columnSmearAccum = FloatArray(sensorW)
@@ -344,7 +420,7 @@ object DigicamIspPipeline {
             val rowOffset = y * sensorW
             for (x in 0 until sensorW) {
                 val idx = rowOffset + x
-                val yL = (0.2126f * rLens[idx] + 0.7152f * gLens[idx] + 0.0722f * bLens[idx]) * spec.exposureBiasGain
+                val yL = (0.2126f * rLens[idx] + 0.7152f * gLens[idx] + 0.0722f * bLens[idx]) * effExpGain
                 lumaLin[idx] = yL
                 if (yL > bloomThreshold) {
                     val ex = ((yL - bloomThreshold) * invBloomSpan).coerceIn(0f, 1.5f)
@@ -357,13 +433,13 @@ object DigicamIspPipeline {
             }
         }
 
-        // STEP 6: Point-light bloom (blur sigma ~3 px), vertical smear, and dark-side blue-violet fringing
         val veilingMean = ((highlightExcessSum / numPixels.toDouble()).toFloat()).coerceIn(0f, 0.25f) * veilingWeight
         val bloomSigmaPx = spec.pointLightBloomSigmaPx.coerceIn(2.0f, 4.0f)
         val highlightBloomMap = gaussianBlurSeparable(highlightExcess, sensorW, sensorH, bloomSigmaPx, blurTmp, highlightExcess)
         val lumaEdgeBlur = gaussianBlurSeparable(lumaLin, sensorW, sensorH, 2.2f, blurTmp, lumaLin)
 
-        // Smooth column smear horizontally across adjacent columns for natural vertical CCD streak
+        checkCancelled()
+
         val smoothedColumnSmear = FloatArray(sensorW) { x ->
             val xm1 = (x - 1).coerceAtLeast(0)
             val xp1 = (x + 1).coerceAtMost(maxX)
@@ -406,15 +482,11 @@ object DigicamIspPipeline {
         val smearWeight = (spec.verticalSmearStrength * tuning.bloomAndSmearMultiplier * strength / sensorH.toFloat()).coerceIn(0f, 0.20f)
         val blueVioletFringeWeight = (spec.blueVioletFringeStrength * tuning.chromaticAberrationMultiplier * strength).coerceIn(0f, 0.25f)
 
-        // STEP 3: Black clip (0.03-0.05), Pre-clip exposure gain (1.4-1.8x, moderated on flash), White clip (0.72-0.82)
         val blackClip = (spec.blackClipLinear * strength).coerceIn(0.0f, 0.055f)
         val invBlackSpan = 1f / (1f - blackClip).coerceAtLeast(0.5f)
-        val baseExpGain = (1f + (spec.exposureBiasGain - 1f) * strength) * shotExposureDrift
-        val effExpGain = if (flashActive) 1f + (baseExpGain - 1f) * 0.55f else baseExpGain
         val whiteClip = (1f - (1f - spec.whiteClipLinear.coerceIn(0.72f, 0.82f)) * strength).coerceIn(0.72f, 0.96f)
         val invWhiteClip = 1f / whiteClip
 
-        // STEP 4: Shot noise (~ sqrt(luma) before tone curve) & Constant Read Noise (after black crush)
         val shotNoiseSigma = (spec.fineLumaGrain * tuning.ccdNoiseMultiplier * effectiveIsoNoiseScale * strength).coerceIn(0f, 0.035f)
         val sigmaLumaFloor = (spec.sigmaLumaFloor * tuning.ccdNoiseMultiplier * strength).coerceIn(0f, 0.045f)
         val sigmaChromaBlotch = (spec.shadowChromaSpeckle * tuning.ccdNoiseMultiplier * strength).coerceIn(0f, 0.065f)
@@ -441,7 +513,7 @@ object DigicamIspPipeline {
                 var g = gBase + veilingMean
                 var b = bBase + veilingMean
 
-                // STEP 6: Point-light bloom (sigma ~3 px) + vertical smear
+                // STEP 6: Point-light bloom + vertical smear
                 val bloomAdd = highlightBloomMap[idx] * bloomWeight
                 val colSmear = (smoothedColumnSmear[x] * smearWeight).coerceAtMost(0.18f)
                 if (colSmear > peakSmear) peakSmear = colSmear
@@ -450,8 +522,8 @@ object DigicamIspPipeline {
                 g += totalBleed * 0.98f
                 b += totalBleed * 1.04f
 
-                // STEP 6: Blue-violet fringing on the dark side of edges at 10-20% strength
-                val yCurr = (0.2126f * rBase + 0.7152f * gBase + 0.0722f * bBase) * spec.exposureBiasGain
+                // STEP 6: Blue-violet fringing on the dark side of edges
+                val yCurr = (0.2126f * rBase + 0.7152f * gBase + 0.0722f * bBase) * effExpGain
                 val yNeighbor = lumaEdgeBlur[idx]
                 val darkSideEdge = (yNeighbor - yCurr).coerceAtLeast(0f)
                 val darkSideMask = (1f - (yCurr / bloomThreshold).coerceIn(0f, 1f)).pow(2)
@@ -465,7 +537,7 @@ object DigicamIspPipeline {
                     b += bvFringe * 1.00f
                 }
 
-                // STEP 3.1: Black clip 0.03-0.05 first in linear space
+                // STEP 3.1: Black clip in linear space
                 r = ((r - blackClip).coerceAtLeast(0f)) * invBlackSpan
                 g = ((g - blackClip).coerceAtLeast(0f)) * invBlackSpan
                 b = ((b - blackClip).coerceAtLeast(0f)) * invBlackSpan
@@ -482,7 +554,7 @@ object DigicamIspPipeline {
                 g = (g + nShot).coerceAtLeast(0f)
                 b = (b + nShot).coerceAtLeast(0f)
 
-                // STEP 3.3: Apply per-channel WB gains (and color matrix) BEFORE clamping each channel to 1.0
+                // STEP 3.3: Apply per-channel WB gains & color matrix BEFORE clamping each channel to 1.0
                 val rMat = (m[0] * r + m[1] * g + m[2] * b) * wbR
                 val gMat = (m[3] * r + m[4] * g + m[5] * b) * wbG
                 val bMat = (m[6] * r + m[7] * g + m[8] * b) * wbB
@@ -491,7 +563,7 @@ object DigicamIspPipeline {
                 g = (g + (gMat - g) * strength).coerceAtLeast(0f)
                 b = (b + (bMat - b) * strength).coerceAtLeast(0f)
 
-                // STEP 3.4: White clip 0.72-0.82 (per mode). When 2+ channels clip, desaturate toward white.
+                // STEP 3.4: White clip; when 2+ channels clip, desaturate toward white
                 r *= invWhiteClip
                 g *= invWhiteClip
                 b *= invWhiteClip
@@ -518,7 +590,6 @@ object DigicamIspPipeline {
                 var cb = -0.168736f * rGam - 0.331264f * gGam + 0.5f * bGam
                 var cr = 0.5f * rGam - 0.418688f * gGam - 0.081312f * bGam
 
-                // Tone curve maps 1.0 -> 1.0 with no top shoulder
                 var yToned = toneLut[(yGam * 1023f + 0.5f).toInt().coerceIn(0, 1023)]
                 if (yToned >= 0.99f || r >= 0.999f || g >= 0.999f || b >= 0.999f) clippedCount++
 
@@ -534,14 +605,13 @@ object DigicamIspPipeline {
                 cb *= satBoost * clipDesat
                 cr *= satBoost * clipDesat
 
-                // STEP 4.2: Constant read noise injected AFTER the black crush (inline bilinear grid sampling)
+                // STEP 4.2: Constant read noise injected AFTER black crush (inline bilinear grid sampling)
                 val nLumaFull = pseudoGaussian(idx * 37 + imageSignature + 8191)
                 val nLumaHalf = sampleBilinear2D(halfLumaGrid, halfW, halfH, x * halfScaleX, halfFy)
                 val nLumaCombined = (0.65f * nLumaFull + 0.35f * nLumaHalf) * 1.148f * sigmaLumaFloor
 
                 var yWithRead = yToned + nLumaCombined
                 if (yWithRead < 0f) {
-                    // Fold negative excursions on 0.0 black so dark areas keep full read-noise floor
                     yWithRead = -yWithRead * 0.85f
                 }
                 yToned = yWithRead.coerceIn(0f, 1f)
@@ -557,8 +627,9 @@ object DigicamIspPipeline {
             }
         }
 
+        checkCancelled()
+
         // STEP 4.3: Smeary In-Camera Noise Reduction AFTER the noise step
-        // rLin, gLin, bLin are now free for scratch & destination buffers.
         val yBlurNr = boxBlurSeparable(yTonePlane, sensorW, sensorH, nrRadius, blurTmp, rLin)
         val cbSmear = if (tuning.useFullSensorResolution) {
             cbPlane
@@ -579,7 +650,6 @@ object DigicamIspPipeline {
             val diff = abs(yOrig - ySmooth)
             if (diff < 0.085f) {
                 val t = 1f - (diff / 0.085f)
-                // Smooth low-contrast texture while retaining the dark-current read noise floor in deep shadows
                 val shadowFloorKeep = (1f - ySmooth).pow(2) * 0.55f
                 val effectiveNr = nrSmearWeight * t * (1f - shadowFloorKeep)
                 yAfterNr[i] = (yOrig + (ySmooth - yOrig) * effectiveNr).coerceIn(0f, 1f)
@@ -602,8 +672,10 @@ object DigicamIspPipeline {
             }
         }
 
+        checkCancelled()
+
         // Stage 6: True 4:2:0 Chroma Subsampling streamed 2 rows at a time directly into internalBmp
-        val internalBmp = Bitmap.createBitmap(sensorW, sensorH, Bitmap.Config.ARGB_8888)
+        val internalBmp = createBitmap(sensorW, sensorH)
         val rowPairPixels = IntArray(sensorW * 2)
         for (y in 0 until sensorH step 2) {
             val rowsInChunk = min(2, sensorH - y)
@@ -644,6 +716,11 @@ object DigicamIspPipeline {
             )
         }
 
+        if (isCancelled() || Thread.currentThread().isInterrupted) {
+            internalBmp.recycle()
+            throw CancellationException("ISP pass cancelled")
+        }
+
         // Stage 8: JPEG Encode/Decode Round-Trip at internal size (skipped in crisp Full Sensor Resolution mode)
         val effectiveJpegQuality: Int
         var compressedKb: Int
@@ -666,7 +743,7 @@ object DigicamIspPipeline {
             }
         }
 
-        // STEP 2: Upscale to 1080p ONLY on final export using Lanczos-3 (skip in preview mode or full/native size)
+        // STEP 2: Upscale to 1080p ONLY on final export using Lanczos-3 (panoramic & heap-guarded)
         val finalOutputBmp: Bitmap
         val outW: Int
         val outH: Int
@@ -675,11 +752,9 @@ object DigicamIspPipeline {
             outH = sensorH
             finalOutputBmp = decodedInternalBmp
         } else {
-            val targetShortEdge = 1080
-            val shortEdge = min(sensorW, sensorH).coerceAtLeast(1)
-            val finalScale = targetShortEdge.toFloat() / shortEdge.toFloat()
-            outW = (((sensorW * finalScale).roundToInt().coerceAtLeast(64)) / 2) * 2
-            outH = (((sensorH * finalScale).roundToInt().coerceAtLeast(64)) / 2) * 2
+            val (targetW, targetH) = computeFinalUpscaleDimensions(sensorW, sensorH, maxHeapBytes)
+            outW = targetW
+            outH = targetH
             finalOutputBmp = resampleLanczos3(decodedInternalBmp, outW, outH)
             if (decodedInternalBmp !== finalOutputBmp) {
                 decodedInternalBmp.recycle()
@@ -739,9 +814,6 @@ object DigicamIspPipeline {
         }
     }
 
-    /**
-     * STEP 3: Tone curve with NO top shoulder — strictly maps 1.0 -> 1.0.
-     */
     private fun buildDigicamToneLut(
         shadowRollOff: Float,
         midtoneGamma: Float,
@@ -766,7 +838,6 @@ object DigicamIspPipeline {
 
             val s = v * v * (3f - 2f * v)
             val curved = (v + (s - v) * contrast).coerceIn(0f, 1f)
-            // Top 5% linearly locks to 1.0 with zero top shoulder roll-off
             lut[i] = if (x >= 0.95f) {
                 val t = (x - 0.95f) / 0.05f
                 (curved + (1f - curved) * t).coerceIn(0f, 1f)
@@ -778,9 +849,6 @@ object DigicamIspPipeline {
         return lut
     }
 
-    /**
-     * Bilinear 2D sampler for smooth subpixel barrel distortion, lateral CA shifts, and compact noise grids.
-     */
     private fun sampleBilinear2D(
         plane: FloatArray,
         width: Int,
@@ -804,10 +872,6 @@ object DigicamIspPipeline {
         return top + (bot - top) * ty
     }
 
-    /**
-     * Separable Gaussian Filter supporting OLPF (0.6..1.5 px), Luma USM (1.0..1.5 px),
-     * and Point-Light Bloom (sigma ~3.0 px).
-     */
     private fun gaussianBlurSeparable(
         src: FloatArray,
         width: Int,
@@ -876,7 +940,6 @@ object DigicamIspPipeline {
         val srcPixels = IntArray(srcW * srcH)
         srcBitmap.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
 
-        // Precompute horizontal 6-tap Lanczos-3 indices & weights
         val hIdx = IntArray(dstW * 6)
         val hWgt = FloatArray(dstW * 6)
         val scaleX = srcW.toFloat() / dstW.toFloat()
@@ -898,7 +961,6 @@ object DigicamIspPipeline {
             }
         }
 
-        // Precompute vertical 6-tap Lanczos-3 indices & weights
         val vIdx = IntArray(dstH * 6)
         val vWgt = FloatArray(dstH * 6)
         val scaleY = srcH.toFloat() / dstH.toFloat()
@@ -920,7 +982,6 @@ object DigicamIspPipeline {
             }
         }
 
-        // Horizontal pass -> packed intermediate R, G, B float planes (srcH * dstW)
         val tmpSize = srcH * dstW
         val tmpR = FloatArray(tmpSize)
         val tmpG = FloatArray(tmpSize)
@@ -948,8 +1009,8 @@ object DigicamIspPipeline {
             }
         }
 
-        // Vertical pass -> final dstPixels (dstW * dstH)
-        val dstPixels = IntArray(dstW * dstH)
+        val outBmp = createBitmap(dstW, dstH)
+        val dstRowPixels = IntArray(dstW)
         for (dy in 0 until dstH) {
             val off = dy * 6
             val r0 = vIdx[off]
@@ -964,7 +1025,6 @@ object DigicamIspPipeline {
             val w3 = vWgt[off + 3]
             val w4 = vWgt[off + 4]
             val w5 = vWgt[off + 5]
-            val outRow = dy * dstW
 
             for (dx in 0 until dstW) {
                 val rVal = (tmpR[r0 + dx] * w0 + tmpR[r1 + dx] * w1 + tmpR[r2 + dx] * w2 +
@@ -973,12 +1033,11 @@ object DigicamIspPipeline {
                     tmpG[r3 + dx] * w3 + tmpG[r4 + dx] * w4 + tmpG[r5 + dx] * w5 + 0.5f).toInt().coerceIn(0, 255)
                 val bVal = (tmpB[r0 + dx] * w0 + tmpB[r1 + dx] * w1 + tmpB[r2 + dx] * w2 +
                     tmpB[r3 + dx] * w3 + tmpB[r4 + dx] * w4 + tmpB[r5 + dx] * w5 + 0.5f).toInt().coerceIn(0, 255)
-                dstPixels[outRow + dx] = (0xFF shl 24) or (rVal shl 16) or (gVal shl 8) or bVal
+                dstRowPixels[dx] = (0xFF shl 24) or (rVal shl 16) or (gVal shl 8) or bVal
             }
+            outBmp.setPixels(dstRowPixels, 0, dstW, 0, dy, dstW, 1)
         }
 
-        val outBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
-        outBmp.setPixels(dstPixels, 0, dstW, 0, 0, dstW, dstH)
         return outBmp
     }
 

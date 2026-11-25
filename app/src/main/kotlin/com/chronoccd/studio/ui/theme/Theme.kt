@@ -15,12 +15,17 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.materialkolor.dynamiccolor.ColorSpec
 import com.materialkolor.ktx.animateColorScheme
@@ -108,14 +113,39 @@ val LocalBlackTheme = staticCompositionLocalOf { false }
 @Composable
 private fun rememberSystemContrast(): Double {
     val context = LocalContext.current
-    return remember(context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+    var contrast by remember(context) {
+        val initial = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
             uiModeManager?.contrast?.toDouble()?.coerceIn(-1.0, 1.0) ?: 0.0
         } else {
             0.0
         }
+        mutableDoubleStateOf(initial)
     }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        DisposableEffect(context) {
+            val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            val listener = UiModeManager.ContrastChangeListener { newContrast ->
+                contrast = newContrast.toDouble().coerceIn(-1.0, 1.0)
+            }
+            if (uiModeManager != null) {
+                runCatching {
+                    uiModeManager.addContrastChangeListener(
+                        ContextCompat.getMainExecutor(context),
+                        listener
+                    )
+                }
+            }
+            onDispose {
+                if (uiModeManager != null) {
+                    runCatching { uiModeManager.removeContrastChangeListener(listener) }
+                }
+            }
+        }
+    }
+
+    return contrast
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -144,7 +174,6 @@ fun ChronoCCDTheme(
             WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !darkTheme
         }
     }
-    CustomColors.black = blackTheme && darkTheme
 
     val dynamicColorScheme = rememberDynamicColorScheme(
         seedColor = when (seedColor) {

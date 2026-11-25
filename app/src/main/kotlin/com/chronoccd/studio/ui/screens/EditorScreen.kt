@@ -64,6 +64,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
@@ -95,12 +98,12 @@ fun EditorScreen(
     onToggleXenonFlash: () -> Unit,
     onToggleTimestamp: () -> Unit,
     onCycleTimestampFormat: () -> Unit,
-    onToggleFullSensorResolution: () -> Unit = {},
     onSetShowOriginal: (Boolean) -> Unit,
     onPickGalleryUri: (android.net.Uri) -> Unit,
     onSaveToGallery: () -> Unit,
     onSharePhoto: (android.content.Context) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onToggleFullSensorResolution: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -336,11 +339,10 @@ fun EditorScreen(
                     Image(
                         bitmap = displayBitmap.asImageBitmap(),
                         contentDescription = "Edited Photo Preview",
-                        contentScale = ContentScale.Crop,
+                        contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    // Clean empty state when no photo has been captured or selected yet
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
@@ -393,11 +395,11 @@ fun EditorScreen(
                 // Top-Center Camera Look Pill
                 CameraLookPill(
                     persona = uiState.selectedPersona,
-                    overrideTitle = if (uiState.showOriginalComparison) "Original" else null,
-                    swipeDirection = swipeDirection,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 14.dp)
+                        .padding(top = 14.dp),
+                    overrideTitle = if (uiState.showOriginalComparison) "Original" else null,
+                    swipeDirection = swipeDirection
                 )
 
                 // Expressive Contained Loading Indicator while running ISP pipeline
@@ -418,8 +420,8 @@ fun EditorScreen(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
                     ) {
                         NostalgicDigicamCatalog.forEachIndexed { idx, persona ->
                             val isSelected = persona.id == uiState.selectedPersona.id
@@ -443,10 +445,11 @@ fun EditorScreen(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(38.dp)
+                                    .size(44.dp)
                                     .clip(CircleShape)
                                     .background(chipBg)
-                                    .clickable {
+                                    .semantics { selected = isSelected }
+                                    .clickable(role = Role.Button) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         onSelectPersona(persona)
                                     }

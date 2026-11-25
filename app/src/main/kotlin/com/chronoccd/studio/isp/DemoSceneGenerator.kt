@@ -9,6 +9,8 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withTranslation
 
 data class DemoScenePreset(
     val id: String,
@@ -51,7 +53,7 @@ object DemoSceneGenerator {
         width: Int = 960,
         height: Int = 720
     ): Bitmap {
-        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(width, height)
         val canvas = Canvas(bmp)
         when (sceneId) {
             "sunny_skatepark" -> drawSunnySkatepark(canvas, width.toFloat(), height.toFloat())
@@ -344,17 +346,15 @@ object DemoSceneGenerator {
         canvas.drawLine(w * 0.18f, h, w * 0.24f, h * 0.24f, paint)
         canvas.drawLine(w * 0.82f, h, w * 0.76f, h * 0.30f, paint)
         for (angle in listOf(-50f, -20f, 15f, 45f)) {
-            canvas.save()
-            canvas.translate(w * 0.24f, h * 0.24f)
-            canvas.rotate(angle)
-            canvas.drawOval(RectF(-w * 0.10f, -10f, w * 0.10f, 10f), paint)
-            canvas.restore()
+            canvas.withTranslation(w * 0.24f, h * 0.24f) {
+                rotate(angle)
+                drawOval(RectF(-w * 0.10f, -10f, w * 0.10f, 10f), paint)
+            }
 
-            canvas.save()
-            canvas.translate(w * 0.76f, h * 0.30f)
-            canvas.rotate(angle)
-            canvas.drawOval(RectF(-w * 0.09f, -9f, w * 0.09f, 9f), paint)
-            canvas.restore()
+            canvas.withTranslation(w * 0.76f, h * 0.30f) {
+                rotate(angle)
+                drawOval(RectF(-w * 0.09f, -9f, w * 0.09f, 9f), paint)
+            }
         }
     }
 }
