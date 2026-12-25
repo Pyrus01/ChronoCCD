@@ -21,6 +21,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -187,6 +188,7 @@ fun CameraScreen(
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
     var cameraControlRef by remember { mutableStateOf<androidx.camera.core.CameraControl?>(null) }
+    var cameraInfoRef by remember { mutableStateOf<CameraInfo?>(null) }
     var linearTonemapActive by remember { mutableStateOf(false) }
     var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
     var maxZoomRatio by remember { mutableFloatStateOf(5.0f) }
@@ -307,6 +309,7 @@ fun CameraScreen(
                     provider.unbindAll()
                     val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
                     cameraControlRef = camera.cameraControl
+                    cameraInfoRef = camera.cameraInfo
 
                     val zoomState = camera.cameraInfo.zoomState.value
                     val minZ = (zoomState?.minZoomRatio ?: 1.0f).coerceAtLeast(0.5f)
@@ -319,7 +322,9 @@ fun CameraScreen(
                         onSetZoom(clampedZoom)
                     }
                     camera.cameraControl.setZoomRatio(clampedZoom)
-                    camera.cameraControl.setExposureCompensationIndex(0)
+                    computeTargetExposureIndex(camera.cameraInfo, uiState.ispTuning.xenonFlashEnabled)?.let { evIndex ->
+                        camera.cameraControl.setExposureCompensationIndex(evIndex)
+                    }
                 }.onFailure { err ->
                     Log.e("ChronoCCD_Step1", "CameraX bind failed: ${err.message}", err)
                     onCaptureError("Camera error: ${err.message ?: "unable to start viewfinder"}")
@@ -332,6 +337,7 @@ fun CameraScreen(
             runCatching { boundProvider?.unbindAll() }
             imageCaptureRef = null
             cameraControlRef = null
+            cameraInfoRef = null
         }
     }
 
@@ -341,12 +347,19 @@ fun CameraScreen(
         }
     }
 
-    LaunchedEffect(uiState.ispTuning.xenonFlashEnabled, imageCaptureRef) {
+    LaunchedEffect(uiState.ispTuning.xenonFlashEnabled, imageCaptureRef, cameraControlRef, cameraInfoRef) {
         runCatching {
             imageCaptureRef?.flashMode = if (uiState.ispTuning.xenonFlashEnabled) {
                 ImageCapture.FLASH_MODE_ON
             } else {
                 ImageCapture.FLASH_MODE_OFF
+            }
+            val info = cameraInfoRef
+            val control = cameraControlRef
+            if (info != null && control != null) {
+                computeTargetExposureIndex(info, uiState.ispTuning.xenonFlashEnabled)?.let { evIndex ->
+                    control.setExposureCompensationIndex(evIndex)
+                }
             }
         }
     }
@@ -985,6 +998,20 @@ private fun configureImageCaptureWithCharacteristics(
         "Configured ImageCapture from CameraCharacteristics: ${appliedSummary.joinToString(", ")}, linearTonemapActive=$linearTonemapActive"
     )
     return linearTonemapActive
+}
+
+private fun computeTargetExposureIndex(cameraInfo: CameraInfo, flashEnabled: Boolean): Int? {
+    val state = cameraInfo.exposureState
+    if (!state.isExposureCompensationSupported) return null
+    val range = state.exposureCompensationRange
+    if (!flashEnabled) {
+        return 0.coerceIn(range.lower, range.upper)
+    }
+    val step = state.exposureCompensationStep.toFloat()
+    if (step <= 0f) return null
+    val maxFlashIndex = minOf(0, range.upper).coerceAtLeast(range.lower)
+    // Pull hardware AE down by -0.6 EV for single-frame Xenon flash so close subjects retain highlight detail
+    return (-0.6f / step).roundToInt().coerceIn(range.lower, maxFlashIndex)
 }
 
 private fun imageProxyToBitmap(image: ImageProxy, isFrontCamera: Boolean = false): Bitmap? {

@@ -97,6 +97,15 @@ object DigicamAgslShader {
             return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
         }
 
+        // C1-smooth highlight compression shoulder for direct Xenon flash headroom
+        float softFlashShoulder(float x) {
+            float knee = 0.70;
+            if (x <= knee) return x;
+            float over = x - knee;
+            float span = 1.0 - knee;
+            return knee + span * (over / (over + span));
+        }
+
         // STEP 3: Tone curve with NO top shoulder — strictly maps 1.0 -> 1.0
         float applyDigicamToneCurve(float x) {
             float blackToe = clamp(shadowRollOff * 0.09, 0.0, 0.05);
@@ -167,8 +176,8 @@ object DigicamAgslShader {
             // STEP 6: Halved Vignette vs Softened Natural Xenon Flash
             if (flashActive > 0.5) {
                 float flashFalloff = clamp(rSq * 0.85, 0.0, 1.0);
-                float env = 1.04 - 0.28 * flashFalloff;
-                float3 flashTint = float3(0.98 + 0.05 * flashFalloff, 1.0, 1.03 - 0.07 * flashFalloff);
+                float env = 0.98 - 0.24 * flashFalloff;
+                float3 flashTint = float3(0.99 + 0.04 * flashFalloff, 1.0, 1.02 - 0.06 * flashFalloff);
                 float3 flashScale = env * flashTint;
                 colLin *= flashScale;
                 meanLin *= flashScale;
@@ -180,12 +189,12 @@ object DigicamAgslShader {
                 bloomMeanLin *= vig;
             }
 
-            float effExpGain = (flashActive > 0.5) ? mix(1.0, exposureBias, 0.55) : exposureBias;
+            float effExpGain = exposureBias;
 
-            // STEP 6: Point-light bloom (threshold luma > 0.82, sigma ~3 px) & dark-side blue-violet fringing
+            // STEP 6: Point-light bloom & dark-side blue-violet fringing
             float yCurrPre = dot(colLin, float3(0.2126, 0.7152, 0.0722)) * effExpGain;
             float yBloomPre = dot(bloomMeanLin, float3(0.2126, 0.7152, 0.0722)) * effExpGain;
-            float hiEx = clamp((yBloomPre - bloomThreshold) / max(0.10, 1.0 - bloomThreshold), 0.0, 1.5);
+            float hiEx = clamp((yBloomPre - bloomThreshold) / max(0.08, 1.0 - bloomThreshold), 0.0, 1.5);
             colLin += float3(1.0, 0.98, 1.04) * (hiEx * highlightBloom);
 
             float darkSideEdge = max(0.0, yBloomPre - yCurrPre);
@@ -198,12 +207,12 @@ object DigicamAgslShader {
                 colLin.b += bv * 1.00;
             }
 
-            // STEP 3.1: Black clip 0.03-0.05 first in linear space
+            // STEP 3.1: Black clip in linear space
             float invBlackSpan = 1.0 / max(0.5, 1.0 - blackClip);
             colLin = max(float3(0.0), colLin - float3(blackClip)) * invBlackSpan;
             meanLin = max(float3(0.0), meanLin - float3(blackClip)) * invBlackSpan;
 
-            // STEP 3.2: Pre-clip exposure gain (moderated when Xenon flash is enabled)
+            // STEP 3.2: Pre-clip exposure gain (flash-aware uniform)
             colLin *= effExpGain;
             meanLin *= effExpGain;
 
@@ -223,12 +232,26 @@ object DigicamAgslShader {
             meanMat.g = max(0.0, dot(row1, meanLin) * wbGains.g);
             meanMat.b = max(0.0, dot(row2, meanLin) * wbGains.b);
 
-            // STEP 3.4: White clip (per mode). When 2+ channels clip, desaturate toward white.
+            // STEP 3.4: White clip; in Xenon flash mode apply soft highlight shoulder before clipping
             float invWhite = 1.0 / clamp(whiteClip, 0.72, 0.96);
             ccdLin *= invWhite;
-            meanMat = clamp(meanMat * invWhite, float3(0.0), float3(1.0));
+            meanMat *= invWhite;
+            if (flashActive > 0.5) {
+                ccdLin = float3(
+                    softFlashShoulder(ccdLin.r),
+                    softFlashShoulder(ccdLin.g),
+                    softFlashShoulder(ccdLin.b)
+                );
+                meanMat = float3(
+                    softFlashShoulder(meanMat.r),
+                    softFlashShoulder(meanMat.g),
+                    softFlashShoulder(meanMat.b)
+                );
+            }
+            meanMat = clamp(meanMat, float3(0.0), float3(1.0));
 
-            float3 clipT = clamp((ccdLin - float3(0.88)) / 0.12, float3(0.0), float3(1.0));
+            float clipThreshold = (flashActive > 0.5) ? 0.96 : 0.88;
+            float3 clipT = clamp((ccdLin - float3(clipThreshold)) / (1.0 - clipThreshold), float3(0.0), float3(1.0));
             float twoChanClip = max(min(clipT.r, clipT.g), max(min(clipT.g, clipT.b), min(clipT.r, clipT.b)));
             if (twoChanClip > 0.0) {
                 ccdLin = mix(min(ccdLin, float3(1.0)), float3(1.0), twoChanClip);
@@ -318,17 +341,33 @@ object DigicamAgslShader {
                 shader.setFloatUniform("row2", m[6], m[7], m[8])
                 shader.setFloatUniform("wbGains", spec.wbGainR, spec.wbGainG, spec.wbGainB)
                 shader.setFloatUniform("satBoost", 1f + (spec.saturationBoost - 1f) * strength)
-                val effShadow = ((if (tuning.xenonFlashEnabled) {
-                    (spec.shadowRollOff + 0.04f).coerceAtMost(0.45f)
+                val flashActive = tuning.xenonFlashEnabled
+                val effShadow = (spec.shadowRollOff * (if (flashActive) 0.90f else 1f) * strength).coerceIn(0f, 0.45f)
+                val effContrast = (spec.toneContrast * (if (flashActive) 0.85f else 1f) * strength).coerceIn(0f, 0.52f)
+                val effGamma = if (flashActive) {
+                    val flashGamma = spec.midtoneGamma + (1f - spec.midtoneGamma) * 0.45f
+                    1f + (flashGamma - 1f) * strength
                 } else {
-                    spec.shadowRollOff
-                }) * strength).coerceIn(0f, 0.45f)
-                val effContrast = ((if (tuning.xenonFlashEnabled) {
-                    (spec.toneContrast + 0.03f).coerceAtMost(0.52f)
+                    1f + (spec.midtoneGamma - 1f) * strength
+                }
+                val effExposureBias = if (flashActive) {
+                    val flashTargetGain = 0.96f + (spec.exposureBiasGain - 1.40f) * 0.12f
+                    1f + (flashTargetGain - 1f) * strength
                 } else {
-                    spec.toneContrast
-                }) * strength).coerceIn(0f, 0.52f)
-                val effGamma = 1f + (spec.midtoneGamma - 1f) * strength
+                    1f + (spec.exposureBiasGain - 1f) * strength
+                }
+                val flashBloomScale = if (flashActive) 0.45f else 1f
+                val effBloomThreshold = if (flashActive) {
+                    0.92f
+                } else {
+                    spec.pointLightBloomThreshold.coerceIn(0.75f, 0.90f)
+                }
+                val effBlackClip = (spec.blackClipLinear * (if (flashActive) 0.65f else 1f) * strength).coerceIn(0f, 0.055f)
+                val effWhiteClip = if (flashActive) {
+                    0.96f
+                } else {
+                    (1f - (1f - spec.whiteClipLinear.coerceIn(0.72f, 0.82f)) * strength).coerceIn(0.72f, 0.96f)
+                }
                 shader.setFloatUniform("shadowRollOff", effShadow)
                 shader.setFloatUniform("invGamma", 1f / effGamma.coerceIn(0.75f, 1.35f))
                 shader.setFloatUniform("toneContrast", effContrast)
@@ -339,8 +378,8 @@ object DigicamAgslShader {
                 shader.setFloatUniform("usmRadiusPx", spec.usmRadiusPx)
                 shader.setFloatUniform("usmCrisp", spec.usmCrispness * tuning.edgeHaloUsmMultiplier * strength)
                 shader.setFloatUniform("usmHaloCap", spec.usmHaloLimit * tuning.edgeHaloUsmMultiplier * strength)
-                shader.setFloatUniform("highlightBloom", spec.highlightBloomAmount * tuning.bloomAndSmearMultiplier * strength)
-                shader.setFloatUniform("bloomThreshold", spec.pointLightBloomThreshold)
+                shader.setFloatUniform("highlightBloom", spec.highlightBloomAmount * tuning.bloomAndSmearMultiplier * flashBloomScale * strength)
+                shader.setFloatUniform("bloomThreshold", effBloomThreshold)
                 shader.setFloatUniform("blueVioletFringe", spec.blueVioletFringeStrength * tuning.chromaticAberrationMultiplier * strength)
                 shader.setFloatUniform("fineGrain", spec.fineLumaGrain * tuning.ccdNoiseMultiplier * strength)
                 shader.setFloatUniform("chromaBlotch", spec.shadowChromaSpeckle * tuning.ccdNoiseMultiplier * strength)
@@ -352,17 +391,17 @@ object DigicamAgslShader {
                 shader.setFloatUniform("caKb", spec.caKb * tuning.chromaticAberrationMultiplier * strength)
                 shader.setFloatUniform("barrelK", spec.barrelDistortion * strength)
                 shader.setFloatUniform("vignetteWeight", spec.lensVignette * strength)
-                shader.setFloatUniform("exposureBias", 1f + (spec.exposureBiasGain - 1f) * strength)
+                shader.setFloatUniform("exposureBias", effExposureBias)
                 shader.setFloatUniform("shadowCyanGreen", spec.shadowCyanGreenTint * strength)
                 shader.setFloatUniform("highlightMagenta", spec.highlightMagentaTilt * strength)
                 shader.setFloatUniform(
                     "sensorLongEdge",
                     if (tuning.useFullSensorResolution) 4096f else (spec.sensorLongEdgePx * tuning.sensorPitchMultiplier).coerceIn(480f, 2048f)
                 )
-                shader.setFloatUniform("flashActive", if (tuning.xenonFlashEnabled) 1f else 0f)
+                shader.setFloatUniform("flashActive", if (flashActive) 1f else 0f)
                 shader.setFloatUniform("linearTonemapActive", if (linearTonemapActive) 1f else 0f)
-                shader.setFloatUniform("blackClip", (spec.blackClipLinear * strength).coerceIn(0f, 0.055f))
-                shader.setFloatUniform("whiteClip", (1f - (1f - spec.whiteClipLinear.coerceIn(0.72f, 0.82f)) * strength).coerceIn(0.72f, 0.96f))
+                shader.setFloatUniform("blackClip", effBlackClip)
+                shader.setFloatUniform("whiteClip", effWhiteClip)
                 shader.setFloatUniform("sigmaLumaFloor", spec.sigmaLumaFloor * tuning.ccdNoiseMultiplier * strength)
 
                 RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()

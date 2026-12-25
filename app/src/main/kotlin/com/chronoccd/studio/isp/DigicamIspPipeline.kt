@@ -320,17 +320,29 @@ object DigicamIspPipeline {
         val barrelK = (spec.barrelDistortion * strength).coerceIn(0f, 0.06f)
         val invBarrelNorm = 1f / (1f + barrelK)
         val vignetteWeight = (spec.lensVignette * strength).coerceIn(0f, 0.12f)
-        val veilingWeight = (spec.veilingFlare * strength).coerceIn(0f, 0.16f)
+        val flashActive = tuning.xenonFlashEnabled
+        val veilingWeight = (spec.veilingFlare * (if (flashActive) 0.35f else 1f) * strength).coerceIn(0f, 0.16f)
 
         val invW = 1f / sensorW.toFloat()
         val invH = 1f / sensorH.toFloat()
         val maxX = sensorW - 1
         val maxY = sensorH - 1
-        val flashActive = tuning.xenonFlashEnabled
 
-        // Compute effective pre-clip exposure gain once so bloom/fringe and exposure stay aligned
+        // Compute effective pre-clip exposure gain once so bloom/fringe and exposure stay aligned.
+        // Hardware flash already illuminates foreground subjects strongly, so skip the daylight +0.5..+0.85 EV
+        // boost and apply a gentle adaptive trim when the captured frame is already bright.
+        val flashAutoTrim = if (flashActive) {
+            1f - ((meanSceneLuma - 0.24f) / 0.46f).coerceIn(0f, 1f) * 0.22f
+        } else {
+            1f
+        }
         val baseExpGain = (1f + (spec.exposureBiasGain - 1f) * strength) * shotExposureDrift
-        val effExpGain = if (flashActive) 1f + (baseExpGain - 1f) * 0.55f else baseExpGain
+        val effExpGain = if (flashActive) {
+            val flashTargetGain = (0.96f + (spec.exposureBiasGain - 1.40f) * 0.12f) * flashAutoTrim
+            (1f + (flashTargetGain - 1f) * strength) * shotExposureDrift
+        } else {
+            baseExpGain
+        }
 
         for (y in 0 until sensorH) {
             val ny = (y + 0.5f) * invH - 0.5f
@@ -386,10 +398,10 @@ object DigicamIspPipeline {
 
                 if (flashActive) {
                     val flashFalloff = (rSq * 0.85f).coerceIn(0f, 1f)
-                    val flashEnvelope = 1.04f - 0.28f * flashFalloff
-                    r *= flashEnvelope * (0.98f + 0.05f * flashFalloff)
+                    val flashEnvelope = 0.98f - 0.24f * flashFalloff
+                    r *= flashEnvelope * (0.99f + 0.04f * flashFalloff)
                     g *= flashEnvelope
-                    b *= flashEnvelope * (1.03f - 0.07f * flashFalloff)
+                    b *= flashEnvelope * (1.02f - 0.06f * flashFalloff)
                 } else {
                     val vig = 1f - vignetteWeight * rSq.coerceIn(0f, 1f)
                     r *= vig
@@ -410,9 +422,13 @@ object DigicamIspPipeline {
         val highlightExcess = gLin
         val blurTmp = bLin
 
-        // STEP 6: Point-light bloom threshold luma > 0.82 (using flash-aware effExpGain)
-        val bloomThreshold = spec.pointLightBloomThreshold.coerceIn(0.75f, 0.90f)
-        val invBloomSpan = 1f / (1f - bloomThreshold).coerceAtLeast(0.10f)
+        // STEP 6: Point-light bloom (raised threshold in flash mode so bright faces do not haze out)
+        val bloomThreshold = if (flashActive) {
+            0.92f
+        } else {
+            spec.pointLightBloomThreshold.coerceIn(0.75f, 0.90f)
+        }
+        val invBloomSpan = 1f / (1f - bloomThreshold).coerceAtLeast(0.08f)
         val columnSmearAccum = FloatArray(sensorW)
         var highlightExcessSum = 0.0
 
@@ -467,25 +483,48 @@ object DigicamIspPipeline {
         val quarterScaleX = (quarterW - 1).toFloat() * invSensorWm1
         val quarterScaleY = (quarterH - 1).toFloat() * invSensorHm1
 
-        // STEP 3: No top shoulder in tone curve — maps 1.0 -> 1.0
+        // STEP 3: Tone curve — moderated contrast/gamma in flash mode to keep skin & midtones natural
+        val effShadowRollOff = if (flashActive) {
+            spec.shadowRollOff * 0.90f * strength
+        } else {
+            spec.shadowRollOff * strength
+        }
+        val effMidtoneGamma = if (flashActive) {
+            val flashGamma = spec.midtoneGamma + (1f - spec.midtoneGamma) * 0.45f
+            1f + (flashGamma - 1f) * strength
+        } else {
+            1f + (spec.midtoneGamma - 1f) * strength
+        }
+        val effToneContrast = if (flashActive) {
+            spec.toneContrast * 0.85f * strength
+        } else {
+            spec.toneContrast * strength
+        }
         val toneLut = buildDigicamToneLut(
-            shadowRollOff = (spec.shadowRollOff + if (flashActive) 0.04f else 0f) * strength,
-            midtoneGamma = 1f + (spec.midtoneGamma - 1f) * strength,
-            contrast = (spec.toneContrast + if (flashActive) 0.03f else 0f) * strength
+            shadowRollOff = effShadowRollOff,
+            midtoneGamma = effMidtoneGamma,
+            contrast = effToneContrast
         )
 
         val m = spec.colorMatrix3x3
         val wbR = spec.wbGainR * shotDriftR
         val wbG = spec.wbGainG
         val wbB = spec.wbGainB * shotDriftB
-        val bloomWeight = (spec.highlightBloomAmount * tuning.bloomAndSmearMultiplier * strength).coerceIn(0f, 0.28f)
-        val smearWeight = (spec.verticalSmearStrength * tuning.bloomAndSmearMultiplier * strength / sensorH.toFloat()).coerceIn(0f, 0.20f)
+        val flashBloomScale = if (flashActive) 0.45f else 1f
+        val bloomWeight = (spec.highlightBloomAmount * tuning.bloomAndSmearMultiplier * flashBloomScale * strength).coerceIn(0f, 0.28f)
+        val smearWeight = (spec.verticalSmearStrength * tuning.bloomAndSmearMultiplier * flashBloomScale * strength / sensorH.toFloat()).coerceIn(0f, 0.20f)
         val blueVioletFringeWeight = (spec.blueVioletFringeStrength * tuning.chromaticAberrationMultiplier * strength).coerceIn(0f, 0.25f)
 
-        val blackClip = (spec.blackClipLinear * strength).coerceIn(0.0f, 0.055f)
+        val blackClip = (spec.blackClipLinear * (if (flashActive) 0.65f else 1f) * strength).coerceIn(0.0f, 0.055f)
         val invBlackSpan = 1f / (1f - blackClip).coerceAtLeast(0.5f)
-        val whiteClip = (1f - (1f - spec.whiteClipLinear.coerceIn(0.72f, 0.82f)) * strength).coerceIn(0.72f, 0.96f)
+        val whiteClip = if (flashActive) {
+            0.96f
+        } else {
+            (1f - (1f - spec.whiteClipLinear.coerceIn(0.72f, 0.82f)) * strength).coerceIn(0.72f, 0.96f)
+        }
         val invWhiteClip = 1f / whiteClip
+        val clipThreshold = if (flashActive) 0.96f else 0.88f
+        val invClipSpan = 1f / (1f - clipThreshold)
 
         val shotNoiseSigma = (spec.fineLumaGrain * tuning.ccdNoiseMultiplier * effectiveIsoNoiseScale * strength).coerceIn(0f, 0.035f)
         val sigmaLumaFloor = (spec.sigmaLumaFloor * tuning.ccdNoiseMultiplier * strength).coerceIn(0f, 0.045f)
@@ -563,14 +602,20 @@ object DigicamIspPipeline {
                 g = (g + (gMat - g) * strength).coerceAtLeast(0f)
                 b = (b + (bMat - b) * strength).coerceAtLeast(0f)
 
-                // STEP 3.4: White clip; when 2+ channels clip, desaturate toward white
+                // STEP 3.4: White clip; in Xenon flash mode apply a C1 soft highlight shoulder first to preserve face/fabric texture
                 r *= invWhiteClip
                 g *= invWhiteClip
                 b *= invWhiteClip
 
-                val rClipT = ((r - 0.88f) / 0.12f).coerceIn(0f, 1f)
-                val gClipT = ((g - 0.88f) / 0.12f).coerceIn(0f, 1f)
-                val bClipT = ((b - 0.88f) / 0.12f).coerceIn(0f, 1f)
+                if (flashActive) {
+                    r = applySoftFlashShoulder(r)
+                    g = applySoftFlashShoulder(g)
+                    b = applySoftFlashShoulder(b)
+                }
+
+                val rClipT = ((r - clipThreshold) * invClipSpan).coerceIn(0f, 1f)
+                val gClipT = ((g - clipThreshold) * invClipSpan).coerceIn(0f, 1f)
+                val bClipT = ((b - clipThreshold) * invClipSpan).coerceIn(0f, 1f)
                 val twoChannelClipT = max(min(rClipT, gClipT), max(min(gClipT, bClipT), min(rClipT, bClipT)))
                 if (twoChannelClipT > 0f) {
                     r += (1f - r.coerceAtMost(1f)) * twoChannelClipT
@@ -1100,6 +1145,18 @@ object DigicamIspPipeline {
             }
         }
         return dst
+    }
+
+    /**
+     * C1-smooth hyperbolic highlight shoulder for direct Xenon flash headroom.
+     * Linear identity up to [knee], then smoothly compresses arbitrarily bright highlights
+     * asymptotically toward 1.0 with unit slope continuity at [knee].
+     */
+    internal fun applySoftFlashShoulder(x: Float, knee: Float = 0.70f): Float {
+        if (x <= knee) return x
+        val over = x - knee
+        val span = 1f - knee
+        return knee + span * (over / (over + span))
     }
 
     private fun pseudoGaussian(seed: Int): Float {

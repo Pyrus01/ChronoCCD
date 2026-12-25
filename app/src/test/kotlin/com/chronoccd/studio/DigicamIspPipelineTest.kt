@@ -167,4 +167,26 @@ class DigicamIspPipelineTest {
             prev = cur
         }
     }
+
+    @Test
+    fun softFlashShoulderPreservesHighlightHeadroomAndContinuity() {
+        // Exact linear identity at and below the 0.70 knee
+        assertEquals(0.0f, DigicamIspPipeline.applySoftFlashShoulder(0.0f), 1e-6f)
+        assertEquals(0.45f, DigicamIspPipeline.applySoftFlashShoulder(0.45f), 1e-6f)
+        assertEquals(0.70f, DigicamIspPipeline.applySoftFlashShoulder(0.70f), 1e-6f)
+
+        // C1 slope continuity right across the knee (~1.0 slope)
+        val eps = 1e-4f
+        val slopeAbove = (DigicamIspPipeline.applySoftFlashShoulder(0.70f + eps) - 0.70f) / eps
+        assertEquals(1.0f, slopeAbove, 1e-2f)
+
+        // Strictly monotonic compression preserving separation well past 1.0 without hard clipping
+        val samples = listOf(0.70f, 0.85f, 1.00f, 1.40f, 2.00f, 3.50f)
+        val outputs = samples.map { DigicamIspPipeline.applySoftFlashShoulder(it) }
+        for (i in 1 until outputs.size) {
+            assertTrue("Expected ${outputs[i]} > ${outputs[i - 1]}", outputs[i] > outputs[i - 1])
+        }
+        assertTrue("Expected bright flash highlight (< 0.95) at 1.4x", outputs[3] < 0.95f)
+        assertTrue("Expected asymptotic cap (< 1.0) at 3.5x", outputs.last() < 1.0f)
+    }
 }
