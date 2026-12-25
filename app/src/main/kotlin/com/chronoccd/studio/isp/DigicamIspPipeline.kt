@@ -286,8 +286,12 @@ object DigicamIspPipeline {
 
         // STEP 2: Gaussian Low-Pass Filter (OLPF) in linear space (skipped in Full Sensor Resolution mode)
         // Reuse rLens as temporary scratch buffer so peak heap remains 6 planes.
-        if (!tuning.useFullSensorResolution) {
-            val olpfSigma = (0.75f + spec.olpfLowPassStrength * strength * 0.85f).coerceIn(0.60f, 1.55f)
+        if (!tuning.useFullSensorResolution && strength > 0.01f) {
+            val olpfSigma = computeOlpfSigma(
+                olpfLowPassStrength = spec.olpfLowPassStrength,
+                strength = strength,
+                longEdgePx = max(sensorW, sensorH)
+            )
             gaussianBlurSeparable(rLin, sensorW, sensorH, olpfSigma, rLens, rLin)
             gaussianBlurSeparable(gLin, sensorW, sensorH, olpfSigma, rLens, gLin)
             gaussianBlurSeparable(bLin, sensorW, sensorH, olpfSigma, rLens, bLin)
@@ -675,13 +679,15 @@ object DigicamIspPipeline {
         checkCancelled()
 
         // STEP 4.3: Smeary In-Camera Noise Reduction AFTER the noise step
+        // Skip extra 3x3 chroma box blur in Full Res and on low-res (<= 960px) sensors where 4:2:0 + JPEG already provides authentic chroma crunch
         val yBlurNr = boxBlurSeparable(yTonePlane, sensorW, sensorH, nrRadius, blurTmp, rLin)
-        val cbSmear = if (tuning.useFullSensorResolution) {
+        val skipChromaBoxBlur = tuning.useFullSensorResolution || max(sensorW, sensorH) <= 960
+        val cbSmear = if (skipChromaBoxBlur) {
             cbPlane
         } else {
             boxBlurSeparable(cbPlane, sensorW, sensorH, 1, blurTmp, cbPlane)
         }
-        val crSmear = if (tuning.useFullSensorResolution) {
+        val crSmear = if (skipChromaBoxBlur) {
             crPlane
         } else {
             boxBlurSeparable(crPlane, sensorW, sensorH, 1, blurTmp, crPlane)
@@ -1145,6 +1151,20 @@ object DigicamIspPipeline {
             }
         }
         return dst
+    }
+
+    /**
+     * Realistic CCD birefringent OLPF sigma scaled by internal sensor resolution so VGA/SVGA
+     * modes retain authentic pixel-level crispness rather than being double-blurred after downsampling.
+     */
+    internal fun computeOlpfSigma(
+        olpfLowPassStrength: Float,
+        strength: Float,
+        longEdgePx: Int
+    ): Float {
+        val resT = ((longEdgePx - 640f) / 960f).coerceIn(0f, 1f)
+        val resScale = 0.68f + 0.32f * resT
+        return ((0.42f + olpfLowPassStrength * strength * 0.38f) * resScale).coerceIn(0.42f, 0.78f)
     }
 
     /**

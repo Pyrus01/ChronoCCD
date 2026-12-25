@@ -189,4 +189,26 @@ class DigicamIspPipelineTest {
         assertTrue("Expected bright flash highlight (< 0.95) at 1.4x", outputs[3] < 0.95f)
         assertTrue("Expected asymptotic cap (< 1.0) at 3.5x", outputs.last() < 1.0f)
     }
+
+    @Test
+    fun olpfSigmaKeepsVgaAndRetroModesCrisp() {
+        val vgaSigma = DigicamIspPipeline.computeOlpfSigma(
+            olpfLowPassStrength = 0.85f,
+            strength = 1.0f,
+            longEdgePx = 640
+        )
+        assertTrue("Expected crisp VGA OLPF sigma <= 0.55px, got $vgaSigma", vgaSigma in 0.42f..0.55f)
+
+        for (camera in NostalgicDigicamCatalog) {
+            val sigma = DigicamIspPipeline.computeOlpfSigma(
+                olpfLowPassStrength = camera.ispSpec.olpfLowPassStrength,
+                strength = 1.0f,
+                longEdgePx = camera.ispSpec.sensorLongEdgePx
+            )
+            assertTrue(
+                "Expected realistic CCD OLPF sigma in [0.42, 0.78] for ${camera.id}, got $sigma",
+                sigma in 0.42f..0.78f
+            )
+        }
+    }
 }

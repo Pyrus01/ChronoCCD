@@ -112,6 +112,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
 
     companion object {
         private const val KEY_USE_FULL_SENSOR_RES = "use_full_sensor_resolution"
+        private const val KEY_XENON_FLASH_ENABLED = "xenon_flash_enabled"
         private const val MAX_ROLL_FILES = 20
         const val MAX_PENDING_CAPTURES = 4
         private val EXIF_DATE_FORMAT: DateTimeFormatter =
@@ -123,7 +124,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     private val _uiState = MutableStateFlow(
         ChronoCCDUiState(
             ispTuning = IspUserTuning(
-                useFullSensorResolution = prefs.getBoolean(KEY_USE_FULL_SENSOR_RES, false)
+                useFullSensorResolution = prefs.getBoolean(KEY_USE_FULL_SENSOR_RES, false),
+                xenonFlashEnabled = prefs.getBoolean(KEY_XENON_FLASH_ENABLED, false)
             ),
             syncThemeWithCamera = prefs.getBoolean("sync_theme_camera", true),
             blackAmoledTheme = prefs.getBoolean("black_amoled", false),
@@ -234,12 +236,17 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun updateIspTuning(transform: (IspUserTuning) -> IspUserTuning) {
         var updatedFullRes = _uiState.value.ispTuning.useFullSensorResolution
+        var updatedFlash = _uiState.value.ispTuning.xenonFlashEnabled
         _uiState.update { state ->
             val next = transform(state.ispTuning)
             updatedFullRes = next.useFullSensorResolution
+            updatedFlash = next.xenonFlashEnabled
             state.copy(ispTuning = next)
         }
-        prefs.edit { putBoolean(KEY_USE_FULL_SENSOR_RES, updatedFullRes) }
+        prefs.edit {
+            putBoolean(KEY_USE_FULL_SENSOR_RES, updatedFullRes)
+            putBoolean(KEY_XENON_FLASH_ENABLED, updatedFlash)
+        }
         reprocessCurrentImage()
     }
 
@@ -247,7 +254,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { state ->
             state.copy(
                 ispTuning = IspUserTuning(
-                    useFullSensorResolution = state.ispTuning.useFullSensorResolution
+                    useFullSensorResolution = state.ispTuning.useFullSensorResolution,
+                    xenonFlashEnabled = state.ispTuning.xenonFlashEnabled
                 )
             )
         }
@@ -260,9 +268,12 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleXenonFlash() {
-        _uiState.update {
-            it.copy(ispTuning = it.ispTuning.copy(xenonFlashEnabled = !it.ispTuning.xenonFlashEnabled))
+        var nextFlash = false
+        _uiState.update { state ->
+            nextFlash = !state.ispTuning.xenonFlashEnabled
+            state.copy(ispTuning = state.ispTuning.copy(xenonFlashEnabled = nextFlash))
         }
+        prefs.edit { putBoolean(KEY_XENON_FLASH_ENABLED, nextFlash) }
         reprocessCurrentImage()
     }
 
