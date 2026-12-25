@@ -15,6 +15,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -83,6 +84,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -123,9 +125,14 @@ import com.chronoccd.studio.ui.components.ExpressiveSideActionTile
 import com.chronoccd.studio.ui.components.ExpressiveTimestampPill
 import com.chronoccd.studio.ui.components.ResolutionModeToggleBadge
 import com.chronoccd.studio.ui.components.ViewfinderQuartzTimestampOverlay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -193,6 +200,9 @@ fun CameraScreen(
     var minZoomRatio by remember { mutableFloatStateOf(1.0f) }
     var maxZoomRatio by remember { mutableFloatStateOf(5.0f) }
     var isTakingPicture by remember { mutableStateOf(false) }
+    var lastFlashCaptureDoneAtMs by remember { mutableLongStateOf(0L) }
+    var flashMissStreak by remember { mutableIntStateOf(0) }
+    var useTorchFlashFallback by remember { mutableStateOf(false) }
 
     // Live smoothed accelerometer roll-angle horizon indicator (gated against flat-lay jitter)
     var rollAngleDeg by remember { mutableFloatStateOf(0f) }
@@ -256,6 +266,8 @@ fun CameraScreen(
     DisposableEffect(hasCameraPermission, uiState.isFrontCamera, previewViewRef) {
         var isDisposed = false
         var boundProvider: ProcessCameraProvider? = null
+        flashMissStreak = 0
+        useTorchFlashFallback = false
         val pv = previewViewRef
         if (hasCameraPermission && pv != null) {
             val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
@@ -334,6 +346,7 @@ fun CameraScreen(
         }
         onDispose {
             isDisposed = true
+            runCatching { cameraControlRef?.enableTorch(false) }
             runCatching { boundProvider?.unbindAll() }
             imageCaptureRef = null
             cameraControlRef = null
@@ -841,40 +854,86 @@ fun CameraScreen(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     val capture = imageCaptureRef
+                    val control = cameraControlRef
+                    val info = cameraInfoRef
                     val isFront = uiState.isFrontCamera
                     val isLinearTonemap = linearTonemapActive
+                    val wantHardwareFlash = uiState.ispTuning.xenonFlashEnabled &&
+                        !isFront &&
+                        (info?.hasFlashUnit() == true)
                     if (capture != null) {
                         isTakingPicture = true
-                        val mainExecutor = ContextCompat.getMainExecutor(context)
-                        // STEP 1: Strictly use the ImageCapture still, never the preview stream
-                        capture.takePicture(
-                            captureDecodeExecutor,
-                            object : ImageCapture.OnImageCapturedCallback() {
-                                override fun onCaptureSuccess(image: ImageProxy) {
-                                    val bmp = try {
-                                        imageProxyToBitmap(image, isFront)
-                                    } finally {
-                                        image.close()
-                                    }
-                                    mainExecutor.execute {
-                                        isTakingPicture = false
-                                        if (bmp != null) {
-                                            onCapturePhoto(bmp, "Camera", isLinearTonemap)
-                                        } else {
-                                            onCaptureError("Capture decode failed. Please try again.")
-                                        }
+                        coroutineScope.launch {
+                            try {
+                                if (wantHardwareFlash) {
+                                    // Allow LED driver & Camera2 3A state >= 380ms to reset between consecutive flash shots
+                                    val elapsed = SystemClock.elapsedRealtime() - lastFlashCaptureDoneAtMs
+                                    if (elapsed in 0L until 380L) {
+                                        delay(380L - elapsed)
                                     }
                                 }
 
-                                override fun onError(exception: ImageCaptureException) {
-                                    Log.e("ChronoCCD_Step1", "ImageCapture failed: ${exception.message}", exception)
-                                    mainExecutor.execute {
-                                        isTakingPicture = false
-                                        onCaptureError("Capture failed: ${exception.message ?: "camera error"}")
+                                // STEP 1: Strictly use the ImageCapture still, never the preview stream
+                                val result: Result<Bitmap> = if (
+                                    wantHardwareFlash &&
+                                    useTorchFlashFallback &&
+                                    control != null
+                                ) {
+                                    captureWithTorchAsFlash(
+                                        capture = capture,
+                                        control = control,
+                                        info = info,
+                                        decodeExecutor = captureDecodeExecutor,
+                                        isFrontCamera = isFront
+                                    )
+                                } else {
+                                    val primary = captureStillBitmap(capture, captureDecodeExecutor, isFront)
+                                    val primaryBmp = primary.getOrNull()
+                                    val missedFlash = wantHardwareFlash &&
+                                        primaryBmp != null &&
+                                        control != null &&
+                                        withContext(Dispatchers.Default) {
+                                            isMissedFlashBlackBitmap(primaryBmp, isLinearTonemap)
+                                        }
+                                    if (missedFlash) {
+                                        Log.w(
+                                            "ChronoCCD_Flash",
+                                            "Detected missed-flash black frame from FLASH_MODE_ON; retrying with continuous torch fallback"
+                                        )
+                                        if (!primaryBmp.isRecycled) primaryBmp.recycle()
+                                        flashMissStreak += 1
+                                        if (flashMissStreak >= 2) {
+                                            useTorchFlashFallback = true
+                                        }
+                                        captureWithTorchAsFlash(
+                                            capture = capture,
+                                            control = control,
+                                            info = info,
+                                            decodeExecutor = captureDecodeExecutor,
+                                            isFrontCamera = isFront
+                                        )
+                                    } else {
+                                        if (wantHardwareFlash && primaryBmp != null) {
+                                            flashMissStreak = 0
+                                        }
+                                        primary
                                     }
                                 }
+
+                                if (wantHardwareFlash) {
+                                    lastFlashCaptureDoneAtMs = SystemClock.elapsedRealtime()
+                                }
+
+                                result.onSuccess { bmp ->
+                                    onCapturePhoto(bmp, "Camera", isLinearTonemap)
+                                }.onFailure { err ->
+                                    Log.e("ChronoCCD_Step1", "ImageCapture failed: ${err.message}", err)
+                                    onCaptureError("Capture failed: ${err.message ?: "camera error"}")
+                                }
+                            } finally {
+                                isTakingPicture = false
                             }
-                        )
+                        }
                     } else {
                         onCaptureError("Camera is still initializing…")
                     }
@@ -1004,7 +1063,7 @@ private fun computeTargetExposureIndex(cameraInfo: CameraInfo, flashEnabled: Boo
     val state = cameraInfo.exposureState
     if (!state.isExposureCompensationSupported) return null
     val range = state.exposureCompensationRange
-    if (!flashEnabled) {
+    if (!flashEnabled || !cameraInfo.hasFlashUnit()) {
         return 0.coerceIn(range.lower, range.upper)
     }
     val step = state.exposureCompensationStep.toFloat()
@@ -1012,6 +1071,122 @@ private fun computeTargetExposureIndex(cameraInfo: CameraInfo, flashEnabled: Boo
     val maxFlashIndex = minOf(0, range.upper).coerceAtLeast(range.lower)
     // Pull hardware AE down by -0.6 EV for single-frame Xenon flash so close subjects retain highlight detail
     return (-0.6f / step).roundToInt().coerceIn(range.lower, maxFlashIndex)
+}
+
+private suspend fun captureStillBitmap(
+    capture: ImageCapture,
+    decodeExecutor: Executor,
+    isFrontCamera: Boolean
+): Result<Bitmap> = suspendCancellableCoroutine { cont ->
+    capture.takePicture(
+        decodeExecutor,
+        object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                val bmp = try {
+                    imageProxyToBitmap(image, isFrontCamera)
+                } finally {
+                    image.close()
+                }
+                if (bmp == null) {
+                    if (cont.isActive) {
+                        cont.resume(Result.failure(IllegalStateException("Capture decode failed")))
+                    }
+                } else if (cont.isActive) {
+                    cont.resume(Result.success(bmp))
+                } else {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                if (cont.isActive) {
+                    cont.resume(Result.failure(exception))
+                }
+            }
+        }
+    )
+}
+
+/**
+ * Torch-as-Flash fallback for Camera2 HALs whose single-pulse FLASH_MODE_ON strobe desyncs from
+ * sensor readout and yields a pitch-black frame. Keeps the LED steadily lit across AE convergence
+ * and shutter readout, and unconditionally disables the torch in [NonCancellable] cleanup.
+ */
+private suspend fun captureWithTorchAsFlash(
+    capture: ImageCapture,
+    control: androidx.camera.core.CameraControl,
+    info: CameraInfo,
+    decodeExecutor: Executor,
+    isFrontCamera: Boolean
+): Result<Bitmap> {
+    val savedFlashMode = capture.flashMode
+    return try {
+        capture.flashMode = ImageCapture.FLASH_MODE_OFF
+        // Torch LEDs are ~1 EV dimmer than single-pulse flash strobes; capture at 0 EV while torch is lit
+        computeTargetExposureIndex(info, flashEnabled = false)?.let { zeroEv ->
+            runCatching { control.setExposureCompensationIndex(zeroEv) }
+        }
+        runCatching { control.enableTorch(true) }
+        // Give LED + Camera2 AE/AWB time to settle on the continuously lit scene
+        delay(320L)
+        captureStillBitmap(capture, decodeExecutor, isFrontCamera)
+    } finally {
+        withContext(NonCancellable) {
+            runCatching { control.enableTorch(false) }
+            runCatching { capture.flashMode = savedFlashMode }
+            computeTargetExposureIndex(
+                cameraInfo = info,
+                flashEnabled = savedFlashMode == ImageCapture.FLASH_MODE_ON
+            )?.let { restoreEv ->
+                runCatching { control.setExposureCompensationIndex(restoreEv) }
+            }
+        }
+    }
+}
+
+internal fun isMissedFlashFrameStats(
+    meanLuma: Float,
+    p95MaxChannel: Float,
+    linearTonemapActive: Boolean
+): Boolean {
+    return if (linearTonemapActive) {
+        meanLuma < 0.018f && p95MaxChannel < 0.045f
+    } else {
+        meanLuma < 0.045f && p95MaxChannel < 0.10f
+    }
+}
+
+private fun isMissedFlashBlackBitmap(bitmap: Bitmap, linearTonemapActive: Boolean): Boolean {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w < 8 || h < 8 || bitmap.isRecycled) return false
+
+    val grid = 16
+    val maxChannels = FloatArray(grid * grid)
+    var lumaSum = 0.0
+    var count = 0
+    val startX = (w * 0.10f).toInt()
+    val spanX = (w * 0.80f).toInt().coerceAtLeast(1)
+    val startY = (h * 0.10f).toInt()
+    val spanY = (h * 0.80f).toInt().coerceAtLeast(1)
+
+    for (gy in 0 until grid) {
+        val py = (startY + (gy * spanY) / grid).coerceIn(0, h - 1)
+        for (gx in 0 until grid) {
+            val px = (startX + (gx * spanX) / grid).coerceIn(0, w - 1)
+            val c = bitmap.getPixel(px, py)
+            val r = ((c ushr 16) and 0xFF) / 255f
+            val g = ((c ushr 8) and 0xFF) / 255f
+            val b = (c and 0xFF) / 255f
+            lumaSum += 0.299 * r + 0.587 * g + 0.114 * b
+            maxChannels[count++] = maxOf(r, g, b)
+        }
+    }
+    if (count == 0) return false
+    maxChannels.sort(0, count)
+    val meanLuma = (lumaSum / count).toFloat()
+    val p95Max = maxChannels[((count - 1) * 0.95f).toInt()]
+    return isMissedFlashFrameStats(meanLuma, p95Max, linearTonemapActive)
 }
 
 private fun imageProxyToBitmap(image: ImageProxy, isFrontCamera: Boolean = false): Bitmap? {

@@ -211,4 +211,39 @@ class DigicamIspPipelineTest {
             )
         }
     }
+
+    @Test
+    fun missedFlashBlackFrameDetectorDistinguishesBlackFramesFromLitShots() {
+        // Missed strobe flash -> near-zero raw frame in both sRGB and linear modes
+        assertTrue(
+            com.chronoccd.studio.ui.screens.isMissedFlashFrameStats(
+                meanLuma = 0.005f,
+                p95MaxChannel = 0.015f,
+                linearTonemapActive = false
+            )
+        )
+        assertTrue(
+            com.chronoccd.studio.ui.screens.isMissedFlashFrameStats(
+                meanLuma = 0.004f,
+                p95MaxChannel = 0.012f,
+                linearTonemapActive = true
+            )
+        )
+
+        // Dim indoor flash shot with visible foreground detail must NOT trigger retry
+        assertTrue(
+            !com.chronoccd.studio.ui.screens.isMissedFlashFrameStats(
+                meanLuma = 0.06f,
+                p95MaxChannel = 0.24f,
+                linearTonemapActive = false
+            )
+        )
+        assertTrue(
+            !com.chronoccd.studio.ui.screens.isMissedFlashFrameStats(
+                meanLuma = 0.025f,
+                p95MaxChannel = 0.11f,
+                linearTonemapActive = true
+            )
+        )
+    }
 }
