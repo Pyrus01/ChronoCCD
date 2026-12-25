@@ -246,4 +246,32 @@ class DigicamIspPipelineTest {
             )
         )
     }
+
+    @Test
+    fun geoFixSelectionFiltersInvalidAndPrefersFreshAccurateFixes() {
+        val now = 1_700_000_000_000L
+        val nullIsland = com.chronoccd.studio.data.GeoFix(0.0, 0.0, 5f, now)
+        val staleFix = com.chronoccd.studio.data.GeoFix(19.4326, -99.1332, 4f, now - 25L * 60 * 60 * 1000)
+        val coarseRecent = com.chronoccd.studio.data.GeoFix(19.4326, -99.1332, 120f, now - 10_000L)
+        val fineRecent = com.chronoccd.studio.data.GeoFix(19.4327, -99.1331, 8f, now - 35_000L)
+        val olderFine = com.chronoccd.studio.data.GeoFix(20.6597, -103.3496, 3f, now - 10L * 60 * 1000)
+
+        assertTrue(!com.chronoccd.studio.data.LocationCaptureHelper.isUsableGeoFix(nullIsland, now))
+        assertTrue(!com.chronoccd.studio.data.LocationCaptureHelper.isUsableGeoFix(staleFix, now))
+        assertTrue(com.chronoccd.studio.data.LocationCaptureHelper.isUsableGeoFix(fineRecent, now))
+
+        // Within the 2-minute freshness window, higher accuracy wins (fineRecent beats coarseRecent)
+        val bestWithinWindow = com.chronoccd.studio.data.LocationCaptureHelper.selectBestGeoFix(
+            listOf(nullIsland, staleFix, coarseRecent, fineRecent, olderFine),
+            now
+        )
+        assertEquals(fineRecent, bestWithinWindow)
+
+        // Significantly newer fix (> 2 minutes newer) beats a 10-minute-old fine fix
+        val fresherWins = com.chronoccd.studio.data.LocationCaptureHelper.selectBestGeoFix(
+            listOf(olderFine, coarseRecent),
+            now
+        )
+        assertEquals(coarseRecent, fresherWins)
+    }
 }

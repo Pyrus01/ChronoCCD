@@ -113,7 +113,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.chronoccd.studio.data.LocationCaptureHelper
 import com.chronoccd.studio.data.NostalgicDigicamCatalog
 import com.chronoccd.studio.isp.DigicamAgslShader
 import com.chronoccd.studio.ui.ChronoCCDUiState
@@ -170,16 +172,47 @@ fun CameraScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var hasLocationPermission by remember {
+        mutableStateOf(LocationCaptureHelper.hasLocationPermission(context))
+    }
 
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasCameraPermission = granted
+    val permissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (Manifest.permission.CAMERA in grants) {
+            hasCameraPermission = grants[Manifest.permission.CAMERA] == true
+        }
+        hasLocationPermission = LocationCaptureHelper.hasLocationPermission(context)
     }
 
     LaunchedEffect(Unit) {
-        if (!hasCameraPermission) {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        val prefs = context.getSharedPreferences("chronoccd_prefs", Context.MODE_PRIVATE)
+        val locationAsked = prefs.getBoolean("location_permission_asked", false)
+        val toRequest = buildList {
+            if (!hasCameraPermission) {
+                add(Manifest.permission.CAMERA)
+            }
+            if (!hasLocationPermission && !locationAsked) {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+                add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            }
+        }
+        if (toRequest.isNotEmpty()) {
+            if (Manifest.permission.ACCESS_FINE_LOCATION in toRequest) {
+                prefs.edit { putBoolean("location_permission_asked", true) }
+            }
+            permissionsLauncher.launch(toRequest.toTypedArray())
+        }
+    }
+
+    DisposableEffect(context, hasLocationPermission) {
+        val stopLocationUpdates = if (hasLocationPermission) {
+            LocationCaptureHelper.startActiveUpdates(context)
+        } else {
+            {}
+        }
+        onDispose {
+            stopLocationUpdates()
         }
     }
 
@@ -606,7 +639,7 @@ fun CameraScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .clickable {
-                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                permissionsLauncher.launch(arrayOf(Manifest.permission.CAMERA))
                             }
                             .padding(32.dp)
                     ) {
@@ -639,7 +672,7 @@ fun CameraScreen(
                         )
                         Spacer(Modifier.height(18.dp))
                         FilledTonalButton(
-                            onClick = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
+                            onClick = { permissionsLauncher.launch(arrayOf(Manifest.permission.CAMERA)) },
                             shapes = ButtonDefaults.shapes()
                         ) {
                             Text("Grant Camera Permission")

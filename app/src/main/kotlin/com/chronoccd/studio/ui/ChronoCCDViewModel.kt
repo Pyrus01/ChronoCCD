@@ -8,6 +8,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.location.Location
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -21,6 +22,7 @@ import androidx.lifecycle.viewModelScope
 import com.chronoccd.studio.data.CapturedPhotoItem
 import com.chronoccd.studio.data.DigicamPersona
 import com.chronoccd.studio.data.IspUserTuning
+import com.chronoccd.studio.data.LocationCaptureHelper
 import com.chronoccd.studio.data.NostalgicDigicamCatalog
 import com.chronoccd.studio.data.TimestampConfig
 import com.chronoccd.studio.data.TimestampFormat
@@ -105,7 +107,8 @@ private data class CaptureJobRequest(
     val persona: DigicamPersona,
     val tuning: IspUserTuning,
     val timestampConfig: TimestampConfig,
-    val editorSessionId: Long
+    val editorSessionId: Long,
+    val location: Location? = null
 )
 
 class ChronoCCDViewModel(application: Application) : AndroidViewModel(application) {
@@ -157,6 +160,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     private var pipelineJob: Job? = null
     private var needsReprocessOnEditorOpen: Boolean = false
     private var lastProcessedWasPreview: Boolean = false
+    private var currentSourceLocation: Location? = null
     private val editorSessionId = AtomicLong(0L)
 
     private val captureQueue = Channel<CaptureJobRequest>(
@@ -369,6 +373,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                 val bmp = withContext(Dispatchers.Default) {
                     DemoSceneGenerator.generateSceneBitmap(preset.id, 960, 720)
                 }
+                currentSourceLocation = null
                 _uiState.update {
                     it.copy(
                         selectedDemoSceneId = preset.id,
@@ -391,11 +396,14 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessingIsp = true) }
             try {
-                val loaded = withContext(Dispatchers.IO) {
-                    decodeSampledBitmapFromUri(getApplication(), uri, 4096)
+                val (loaded, sourceLocation) = withContext(Dispatchers.IO) {
+                    val bmp = decodeSampledBitmapFromUri(getApplication(), uri, 4096)
+                    val loc = if (bmp != null) readExifLocationFromUri(getApplication(), uri) else null
+                    bmp to loc
                 }
                 if (loaded != null) {
                     needsReprocessOnEditorOpen = false
+                    currentSourceLocation = sourceLocation
                     _uiState.update {
                         it.copy(
                             sourceBitmap = loaded,
@@ -443,6 +451,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
+        val captureLocation = LocationCaptureHelper.getBestLastKnownLocation(getApplication())
+
         val request = CaptureJobRequest(
             rawBitmap = rawBitmap,
             sourceNote = sourceNote,
@@ -450,7 +460,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
             persona = state.selectedPersona,
             tuning = state.ispTuning,
             timestampConfig = state.timestampConfig,
-            editorSessionId = editorSessionId.get()
+            editorSessionId = editorSessionId.get(),
+            location = captureLocation
         )
 
         _uiState.update { current ->
@@ -500,14 +511,16 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                             persona = job.persona,
                             timestampConfig = job.timestampConfig,
                             telemetry = fullResult.telemetry,
-                            flashUsed = job.tuning.xenonFlashEnabled
+                            flashUsed = job.tuning.xenonFlashEnabled,
+                            location = job.location
                         )
                         val exported = exportBitmapToMediaStore(
                             context = getApplication(),
                             bitmap = fullResult.bitmap,
                             jpegBytes = fullResult.jpegBytes,
                             persona = job.persona,
-                            jpegQuality = fullResult.telemetry.effectiveJpegQuality
+                            jpegQuality = fullResult.telemetry.effectiveJpegQuality,
+                            location = job.location
                         )
                         item to exported
                     }
@@ -533,6 +546,9 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                     if (editorUnchanged) {
                         needsReprocessOnEditorOpen = false
                         lastProcessedWasPreview = false
+                        if (editorSourceBmp != null) {
+                            currentSourceLocation = job.location
+                        }
                     }
 
                     _uiState.update { current ->
@@ -599,6 +615,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     fun saveCurrentToRollAndGallery() {
         val state = _uiState.value
         val source = state.sourceBitmap ?: return
+        val exportLocation = currentSourceLocation
 
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessingIsp = true) }
@@ -622,14 +639,16 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                         persona = state.selectedPersona,
                         timestampConfig = state.timestampConfig,
                         telemetry = highResResult.telemetry,
-                        flashUsed = state.ispTuning.xenonFlashEnabled
+                        flashUsed = state.ispTuning.xenonFlashEnabled,
+                        location = exportLocation
                     )
                     val exported = exportBitmapToMediaStore(
                         context = getApplication(),
                         bitmap = highResResult.bitmap,
                         jpegBytes = highResResult.jpegBytes,
                         persona = state.selectedPersona,
-                        jpegQuality = highResResult.telemetry.effectiveJpegQuality
+                        jpegQuality = highResResult.telemetry.effectiveJpegQuality,
+                        location = exportLocation
                     )
                     item to exported
                 }
@@ -669,6 +688,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         val persona = state.selectedPersona
         val exportQuality = persona.ispSpec.finalExportJpegQuality.coerceIn(92, 100)
         val needsFullExport = lastProcessedWasPreview && source != null
+        val exportLocation = currentSourceLocation
 
         viewModelScope.launch {
             if (needsFullExport) {
@@ -714,7 +734,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                             exportBitmap.compress(Bitmap.CompressFormat.JPEG, exportQuality, out)
                         }
                     }
-                    writeExifMetadata(file, persona)
+                    writeExifMetadata(file, persona, exportLocation)
                     FileProvider.getUriForFile(
                         context,
                         "${context.packageName}.fileprovider",
@@ -745,13 +765,17 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         editorSessionId.incrementAndGet()
         viewModelScope.launch {
             try {
-                val bmp = withContext(Dispatchers.IO) {
-                    decodeSampledBitmapFromFile(File(item.filePath), 4096)
+                val (bmp, fileLocation) = withContext(Dispatchers.IO) {
+                    val file = File(item.filePath)
+                    val decoded = decodeSampledBitmapFromFile(file, 4096)
+                    val loc = if (decoded != null) readExifLocationFromFile(file) else null
+                    decoded to loc
                 }
                 val persona = NostalgicDigicamCatalog.find { it.id == item.personaId } ?: _uiState.value.selectedPersona
                 if (bmp != null) {
                     needsReprocessOnEditorOpen = false
                     lastProcessedWasPreview = false
+                    currentSourceLocation = fileLocation
                     _uiState.update {
                         it.copy(
                             selectedPersona = persona,
@@ -947,16 +971,62 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun writeExifMetadata(file: File, persona: DigicamPersona) {
+    private fun applyExifMetadata(
+        exif: ExifInterface,
+        persona: DigicamPersona,
+        location: Location?
+    ) {
+        val stamp = LocalDateTime.now().format(EXIF_DATE_FORMAT)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, stamp)
+        exif.setAttribute(ExifInterface.TAG_MAKE, "ChronoCCD")
+        exif.setAttribute(ExifInterface.TAG_MODEL, persona.displayName)
+        if (location != null) {
+            exif.setGpsInfo(location)
+        }
+        exif.saveAttributes()
+    }
+
+    private fun writeExifMetadata(
+        file: File,
+        persona: DigicamPersona,
+        location: Location? = null
+    ) {
         runCatching {
             val exif = ExifInterface(file.absolutePath)
-            val stamp = LocalDateTime.now().format(EXIF_DATE_FORMAT)
-            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
-            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, stamp)
-            exif.setAttribute(ExifInterface.TAG_MAKE, "ChronoCCD")
-            exif.setAttribute(ExifInterface.TAG_MODEL, persona.displayName)
-            exif.saveAttributes()
+            applyExifMetadata(exif, persona, location)
         }
+    }
+
+    private fun extractLocationFromExif(exif: ExifInterface): Location? {
+        val latLon = exif.latLong ?: return null
+        if (latLon.size < 2) return null
+        val lat = latLon[0]
+        val lon = latLon[1]
+        if (!lat.isFinite() || !lon.isFinite()) return null
+        if (kotlin.math.abs(lat) < 1e-6 && kotlin.math.abs(lon) < 1e-6) return null
+        return Location("exif").apply {
+            latitude = lat
+            longitude = lon
+            val alt = exif.getAltitude(Double.NaN)
+            if (!alt.isNaN()) {
+                altitude = alt
+            }
+        }
+    }
+
+    private fun readExifLocationFromFile(file: File): Location? {
+        return runCatching {
+            extractLocationFromExif(ExifInterface(file.absolutePath))
+        }.getOrNull()
+    }
+
+    private fun readExifLocationFromUri(context: Context, uri: Uri): Location? {
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                extractLocationFromExif(ExifInterface(input))
+            }
+        }.getOrNull()
     }
 
     private fun saveProcessedBitmapToAppRoll(
@@ -966,7 +1036,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         persona: DigicamPersona,
         timestampConfig: TimestampConfig,
         telemetry: IspPipelineTelemetry,
-        flashUsed: Boolean
+        flashUsed: Boolean,
+        location: Location? = null
     ): CapturedPhotoItem? {
         return runCatching {
             val rollDir = File(context.filesDir, "roll").apply { mkdirs() }
@@ -979,7 +1050,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                     bitmap.compress(Bitmap.CompressFormat.JPEG, telemetry.effectiveJpegQuality, out)
                 }
             }
-            writeExifMetadata(file, persona)
+            writeExifMetadata(file, persona, location)
             pruneRollDirectory(rollDir)
             val nowStr = LocalDateTime.now().format(DateTimeFormatter.ofPattern("MMM dd, HH:mm"))
             CapturedPhotoItem(
@@ -1003,7 +1074,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         bitmap: Bitmap,
         jpegBytes: ByteArray? = null,
         persona: DigicamPersona,
-        jpegQuality: Int
+        jpegQuality: Int,
+        location: Location? = null
     ): Boolean {
         var insertedUri: Uri? = null
         return try {
@@ -1031,16 +1103,11 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
             }
-            // Tag EXIF DateTimeOriginal / Make / Model before publishing out of IS_PENDING
+            // Tag EXIF DateTimeOriginal / Make / Model / GPS before publishing out of IS_PENDING
             runCatching {
                 resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                     val exif = ExifInterface(pfd.fileDescriptor)
-                    val stamp = LocalDateTime.now().format(EXIF_DATE_FORMAT)
-                    exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
-                    exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, stamp)
-                    exif.setAttribute(ExifInterface.TAG_MAKE, "ChronoCCD")
-                    exif.setAttribute(ExifInterface.TAG_MODEL, persona.displayName)
-                    exif.saveAttributes()
+                    applyExifMetadata(exif, persona, location)
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
