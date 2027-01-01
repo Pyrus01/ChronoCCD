@@ -519,9 +519,10 @@ fun EditorScreen(
             }
 
             // Right: Expressive Squircle Share Tile
+            val canShare = uiState.processedBitmap != null && !uiState.isProcessingIsp
             ExpressiveSideActionTile(
                 onClick = {
-                    if (uiState.processedBitmap != null) {
+                    if (canShare) {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onSharePhoto(context)
                     }
@@ -530,7 +531,7 @@ fun EditorScreen(
                 Icon(
                     imageVector = Icons.Rounded.Share,
                     contentDescription = "Share Photo",
-                    tint = if (uiState.processedBitmap != null) {
+                    tint = if (canShare) {
                         colorScheme.onSurface
                     } else {
                         colorScheme.onSurfaceVariant.copy(alpha = 0.45f)

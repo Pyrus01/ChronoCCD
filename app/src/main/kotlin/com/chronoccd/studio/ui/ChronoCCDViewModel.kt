@@ -47,7 +47,10 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
@@ -120,6 +123,15 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         const val MAX_PENDING_CAPTURES = 4
         private val EXIF_DATE_FORMAT: DateTimeFormatter =
             DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss")
+
+        internal fun formatExifOffset(offset: ZoneOffset): String {
+            val totalSeconds = offset.totalSeconds
+            val sign = if (totalSeconds < 0) "-" else "+"
+            val absSeconds = kotlin.math.abs(totalSeconds)
+            val hours = absSeconds / 3600
+            val minutes = (absSeconds % 3600) / 60
+            return String.format(Locale.US, "%s%02d:%02d", sign, hours, minutes)
+        }
     }
 
     private val prefs = application.getSharedPreferences("chronoccd_prefs", Context.MODE_PRIVATE)
@@ -520,7 +532,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                             jpegBytes = fullResult.jpegBytes,
                             persona = job.persona,
                             jpegQuality = fullResult.telemetry.effectiveJpegQuality,
-                            location = job.location
+                            location = job.location,
+                            exifTaggedFile = item?.let { File(it.filePath) }
                         )
                         item to exported
                     }
@@ -648,7 +661,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                         jpegBytes = highResResult.jpegBytes,
                         persona = state.selectedPersona,
                         jpegQuality = highResResult.telemetry.effectiveJpegQuality,
-                        location = exportLocation
+                        location = exportLocation,
+                        exifTaggedFile = item?.let { File(it.filePath) }
                     )
                     item to exported
                 }
@@ -976,13 +990,24 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         persona: DigicamPersona,
         location: Location?
     ) {
-        val stamp = LocalDateTime.now().format(EXIF_DATE_FORMAT)
+        val nowZdt = ZonedDateTime.now()
+        val stamp = nowZdt.format(EXIF_DATE_FORMAT)
+        val offsetStr = formatExifOffset(nowZdt.offset)
+        exif.setAttribute(ExifInterface.TAG_DATETIME, stamp)
         exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
         exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, stamp)
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, offsetStr)
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offsetStr)
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, offsetStr)
         exif.setAttribute(ExifInterface.TAG_MAKE, "ChronoCCD")
         exif.setAttribute(ExifInterface.TAG_MODEL, persona.displayName)
         if (location != null) {
-            exif.setGpsInfo(location)
+            val stampedLoc = if (location.time > 0L) {
+                location
+            } else {
+                Location(location).apply { time = System.currentTimeMillis() }
+            }
+            exif.setGpsInfo(stampedLoc)
         }
         exif.saveAttributes()
     }
@@ -1012,6 +1037,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
             if (!alt.isNaN()) {
                 altitude = alt
             }
+            time = exif.gpsDateTime?.takeIf { it > 0L } ?: System.currentTimeMillis()
         }
     }
 
@@ -1075,7 +1101,8 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
         jpegBytes: ByteArray? = null,
         persona: DigicamPersona,
         jpegQuality: Int,
-        location: Location? = null
+        location: Location? = null,
+        exifTaggedFile: File? = null
     ): Boolean {
         var insertedUri: Uri? = null
         return try {
@@ -1092,10 +1119,15 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
             insertedUri = uri
+            val usePreTaggedFile = exifTaggedFile != null && exifTaggedFile.isFile
             val stream = resolver.openOutputStream(uri)
                 ?: throw IllegalStateException("Failed to open MediaStore stream")
             stream.use { out ->
-                if (jpegBytes != null) {
+                if (usePreTaggedFile) {
+                    exifTaggedFile.inputStream().use { input ->
+                        input.copyTo(out)
+                    }
+                } else if (jpegBytes != null) {
                     out.write(jpegBytes)
                 } else {
                     if (!bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) {
@@ -1103,11 +1135,13 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
             }
-            // Tag EXIF DateTimeOriginal / Make / Model / GPS before publishing out of IS_PENDING
-            runCatching {
-                resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                    val exif = ExifInterface(pfd.fileDescriptor)
-                    applyExifMetadata(exif, persona, location)
+            if (!usePreTaggedFile) {
+                // Fallback: tag EXIF DateTimeOriginal / Make / Model / GPS before publishing out of IS_PENDING
+                runCatching {
+                    resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                        val exif = ExifInterface(pfd.fileDescriptor)
+                        applyExifMetadata(exif, persona, location)
+                    }
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

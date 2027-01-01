@@ -8,6 +8,7 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import kotlin.math.abs
@@ -28,22 +29,39 @@ object LocationCaptureHelper {
 
     private const val MAX_STALE_AGE_MS = 24L * 60L * 60L * 1000L
     private const val FRESHNESS_WINDOW_MS = 2L * 60L * 1000L
+    private const val CACHE_FAST_PATH_MS = 60_000L
     private const val UPDATE_INTERVAL_MS = 15_000L
     private const val UPDATE_MIN_DISTANCE_M = 15f
 
     @Volatile
     private var latestFix: Location? = null
 
+    fun clearCachedFix() {
+        latestFix = null
+    }
+
     fun hasLocationPermission(context: Context): Boolean {
-        val fine = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
+        val fine = hasFineLocationPermission(context)
         val coarse = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.ACCESS_COARSE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
         return fine || coarse
+    }
+
+    private fun hasFineLocationPermission(context: Context): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun updateLatestFix(loc: Location) {
+        val nowMs = System.currentTimeMillis()
+        val chosen = pickBetterLocation(latestFix, loc, nowMs)
+        if (chosen != null) {
+            latestFix = Location(chosen)
+        }
     }
 
     internal fun isUsableGeoFix(fix: GeoFix, nowMs: Long): Boolean {
@@ -86,38 +104,28 @@ object LocationCaptureHelper {
 
     /**
      * Starts lightweight location updates while the camera screen is active and returns a handle
-     * that MUST be invoked on dispose to unregister the listener.
+     * that MUST be invoked on dispose/pause to cancel pending fixes and unregister the listener.
      */
     @SuppressLint("MissingPermission")
     fun startActiveUpdates(context: Context): () -> Unit {
-        if (!hasLocationPermission(context)) return {}
-        val lm = context.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (!hasLocationPermission(context)) {
+            clearCachedFix()
+            return {}
+        }
+        val appContext = context.applicationContext
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             ?: return {}
 
         // Seed latestFix immediately from last known provider locations
-        getBestLastKnownLocation(context)?.let { latestFix = it }
+        getBestLastKnownLocation(appContext)
 
-        val listener = LocationListener { loc ->
-            val nowMs = System.currentTimeMillis()
-            val prev = latestFix
-            val chosen = pickBetterLocation(prev, loc, nowMs)
-            if (chosen != null) {
-                latestFix = Location(chosen)
-            }
-        }
+        val listener = LocationListener { loc -> updateLatestFix(loc) }
+        val fineGranted = hasFineLocationPermission(appContext)
+        val allProviders = runCatching { lm.allProviders }.getOrDefault(emptyList())
 
-        val providers = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.allProviders.contains(LocationManager.FUSED_PROVIDER)) {
-                add(LocationManager.FUSED_PROVIDER)
-            } else {
-                if (lm.allProviders.contains(LocationManager.GPS_PROVIDER)) add(LocationManager.GPS_PROVIDER)
-                if (lm.allProviders.contains(LocationManager.NETWORK_PROVIDER)) add(LocationManager.NETWORK_PROVIDER)
-            }
-        }
-
-        var registeredAny = false
-        for (provider in providers) {
-            runCatching {
+        fun tryRegister(provider: String): Boolean {
+            if (provider !in allProviders) return false
+            return runCatching {
                 if (lm.isProviderEnabled(provider)) {
                     lm.requestLocationUpdates(
                         provider,
@@ -126,12 +134,70 @@ object LocationCaptureHelper {
                         listener,
                         Looper.getMainLooper()
                     )
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
+
+        var registeredAny = false
+        var primaryProvider: String? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && tryRegister(LocationManager.FUSED_PROVIDER)) {
+            registeredAny = true
+            primaryProvider = LocationManager.FUSED_PROVIDER
+        }
+
+        // Fall back to NETWORK / GPS if FUSED_PROVIDER is unavailable, disabled, or rejected
+        if (!registeredAny) {
+            val fallbacks = buildList {
+                add(LocationManager.NETWORK_PROVIDER)
+                if (fineGranted) add(LocationManager.GPS_PROVIDER)
+            }
+            for (provider in fallbacks) {
+                if (tryRegister(provider)) {
                     registeredAny = true
+                    if (primaryProvider == null) primaryProvider = provider
+                }
+            }
+        }
+
+        // Warm an immediate single-shot fix on cold launch when no fresh fix is cached
+        var currentFixSignal: CancellationSignal? = null
+        val seed = latestFix
+        val needsImmediateFix = seed == null ||
+            (System.currentTimeMillis() - seed.time) > FRESHNESS_WINDOW_MS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && needsImmediateFix) {
+            val singleShotProvider = primaryProvider ?: buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+                add(LocationManager.NETWORK_PROVIDER)
+                if (fineGranted) add(LocationManager.GPS_PROVIDER)
+            }.firstOrNull { provider ->
+                provider in allProviders && runCatching { lm.isProviderEnabled(provider) }.getOrDefault(false)
+            }
+
+            if (singleShotProvider != null) {
+                val signal = CancellationSignal()
+                val started = runCatching {
+                    lm.getCurrentLocation(
+                        singleShotProvider,
+                        signal,
+                        ContextCompat.getMainExecutor(appContext)
+                    ) { loc ->
+                        if (loc != null) updateLatestFix(loc)
+                    }
+                    true
+                }.getOrDefault(false)
+                if (started) {
+                    currentFixSignal = signal
                 }
             }
         }
 
         return {
+            currentFixSignal?.let { signal ->
+                runCatching { signal.cancel() }
+            }
             if (registeredAny) {
                 runCatching { lm.removeUpdates(listener) }
             }
@@ -144,18 +210,35 @@ object LocationCaptureHelper {
      */
     @SuppressLint("MissingPermission")
     fun getBestLastKnownLocation(context: Context): Location? {
-        if (!hasLocationPermission(context)) return null
-        val lm = context.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-            ?: return latestFix?.let { Location(it) }
+        if (!hasLocationPermission(context)) {
+            clearCachedFix()
+            return null
+        }
 
         val nowMs = System.currentTimeMillis()
-        var best: Location? = latestFix?.takeIf { isUsableGeoFix(it.toGeoFix(), nowMs) }
+        val cached = latestFix
+        if (cached != null &&
+            isUsableGeoFix(cached.toGeoFix(), nowMs) &&
+            cached.time > 0L &&
+            (nowMs - cached.time) in 0L..CACHE_FAST_PATH_MS
+        ) {
+            return Location(cached)
+        }
+
+        val appContext = context.applicationContext
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            ?: return cached?.takeIf { isUsableGeoFix(it.toGeoFix(), nowMs) }?.let { Location(it) }
+
+        var best: Location? = cached?.takeIf { isUsableGeoFix(it.toGeoFix(), nowMs) }
+        val fineGranted = hasFineLocationPermission(appContext)
 
         val candidateProviders = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(LocationManager.FUSED_PROVIDER)
             }
-            add(LocationManager.GPS_PROVIDER)
+            if (fineGranted) {
+                add(LocationManager.GPS_PROVIDER)
+            }
             add(LocationManager.NETWORK_PROVIDER)
             add(LocationManager.PASSIVE_PROVIDER)
         }

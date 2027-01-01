@@ -274,4 +274,24 @@ class DigicamIspPipelineTest {
         )
         assertEquals(coarseRecent, fresherWins)
     }
+
+    @Test
+    fun exifOffsetFormatterProducesValidExif231Offsets() {
+        assertEquals(
+            "+00:00",
+            com.chronoccd.studio.ui.ChronoCCDViewModel.formatExifOffset(java.time.ZoneOffset.UTC)
+        )
+        assertEquals(
+            "-06:00",
+            com.chronoccd.studio.ui.ChronoCCDViewModel.formatExifOffset(java.time.ZoneOffset.ofHours(-6))
+        )
+        assertEquals(
+            "+05:30",
+            com.chronoccd.studio.ui.ChronoCCDViewModel.formatExifOffset(java.time.ZoneOffset.ofHoursMinutes(5, 30))
+        )
+        assertEquals(
+            "-08:00",
+            com.chronoccd.studio.ui.ChronoCCDViewModel.formatExifOffset(java.time.ZoneOffset.ofHours(-8))
+        )
+    }
 }

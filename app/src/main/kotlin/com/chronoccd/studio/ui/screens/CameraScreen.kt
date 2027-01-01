@@ -88,6 +88,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -114,6 +115,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import androidx.core.graphics.get
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.chronoccd.studio.data.LocationCaptureHelper
 import com.chronoccd.studio.data.NostalgicDigicamCatalog
@@ -127,6 +131,7 @@ import com.chronoccd.studio.ui.components.ExpressiveSideActionTile
 import com.chronoccd.studio.ui.components.ExpressiveTimestampPill
 import com.chronoccd.studio.ui.components.ResolutionModeToggleBadge
 import com.chronoccd.studio.ui.components.ViewfinderQuartzTimestampOverlay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -205,14 +210,33 @@ fun CameraScreen(
         }
     }
 
-    DisposableEffect(context, hasLocationPermission) {
-        val stopLocationUpdates = if (hasLocationPermission) {
-            LocationCaptureHelper.startActiveUpdates(context)
-        } else {
-            {}
+    val latestXenonFlashEnabled by rememberUpdatedState(uiState.ispTuning.xenonFlashEnabled)
+
+    DisposableEffect(context, lifecycleOwner, hasLocationPermission) {
+        if (!hasLocationPermission) {
+            LocationCaptureHelper.clearCachedFix()
+            return@DisposableEffect onDispose {}
         }
+        var stopLocationUpdates: (() -> Unit)? = null
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    if (stopLocationUpdates == null) {
+                        stopLocationUpdates = LocationCaptureHelper.startActiveUpdates(context)
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    stopLocationUpdates?.invoke()
+                    stopLocationUpdates = null
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            stopLocationUpdates()
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            stopLocationUpdates?.invoke()
+            stopLocationUpdates = null
         }
     }
 
@@ -240,7 +264,7 @@ fun CameraScreen(
     // Live smoothed accelerometer roll-angle horizon indicator (gated against flat-lay jitter)
     var rollAngleDeg by remember { mutableFloatStateOf(0f) }
     var isFlatLay by remember { mutableStateOf(false) }
-    DisposableEffect(context) {
+    DisposableEffect(context, lifecycleOwner) {
         val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         val accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         val listener = if (sensorManager != null && accelerometer != null) {
@@ -269,12 +293,35 @@ fun CameraScreen(
         } else {
             null
         }
-        if (listener != null && accelerometer != null) {
-            sensorManager.registerListener(listener, accelerometer, SensorManager.SENSOR_DELAY_UI)
+        var isSensorRegistered = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    hasCameraPermission = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    hasLocationPermission = LocationCaptureHelper.hasLocationPermission(context)
+                    if (!isSensorRegistered && sensorManager != null && accelerometer != null && listener != null) {
+                        sensorManager.registerListener(listener, accelerometer, SensorManager.SENSOR_DELAY_UI)
+                        isSensorRegistered = true
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (isSensorRegistered && listener != null) {
+                        sensorManager?.unregisterListener(listener)
+                        isSensorRegistered = false
+                    }
+                }
+                else -> Unit
+            }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            if (listener != null) {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (isSensorRegistered && listener != null) {
                 sensorManager?.unregisterListener(listener)
+                isSensorRegistered = false
             }
         }
     }
@@ -917,7 +964,8 @@ fun CameraScreen(
                                         control = control,
                                         info = info,
                                         decodeExecutor = captureDecodeExecutor,
-                                        isFrontCamera = isFront
+                                        isFrontCamera = isFront,
+                                        isFlashCurrentlyEnabled = { latestXenonFlashEnabled }
                                     )
                                 } else {
                                     val primary = captureStillBitmap(capture, captureDecodeExecutor, isFront)
@@ -943,7 +991,8 @@ fun CameraScreen(
                                             control = control,
                                             info = info,
                                             decodeExecutor = captureDecodeExecutor,
-                                            isFrontCamera = isFront
+                                            isFrontCamera = isFront,
+                                            isFlashCurrentlyEnabled = { latestXenonFlashEnabled }
                                         )
                                     } else {
                                         if (wantHardwareFlash && primaryBmp != null) {
@@ -963,6 +1012,11 @@ fun CameraScreen(
                                     Log.e("ChronoCCD_Step1", "ImageCapture failed: ${err.message}", err)
                                     onCaptureError("Capture failed: ${err.message ?: "camera error"}")
                                 }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                Log.e("ChronoCCD_Step1", "Shutter capture error: ${e.message}", e)
+                                onCaptureError("Capture failed: ${e.message ?: "camera error"}")
                             } finally {
                                 isTakingPicture = false
                             }
@@ -1150,9 +1204,9 @@ private suspend fun captureWithTorchAsFlash(
     control: androidx.camera.core.CameraControl,
     info: CameraInfo,
     decodeExecutor: Executor,
-    isFrontCamera: Boolean
+    isFrontCamera: Boolean,
+    isFlashCurrentlyEnabled: () -> Boolean
 ): Result<Bitmap> {
-    val savedFlashMode = capture.flashMode
     return try {
         capture.flashMode = ImageCapture.FLASH_MODE_OFF
         // Torch LEDs are ~1 EV dimmer than single-pulse flash strobes; capture at 0 EV while torch is lit
@@ -1166,10 +1220,17 @@ private suspend fun captureWithTorchAsFlash(
     } finally {
         withContext(NonCancellable) {
             runCatching { control.enableTorch(false) }
-            runCatching { capture.flashMode = savedFlashMode }
+            val restoreFlashOn = isFlashCurrentlyEnabled()
+            runCatching {
+                capture.flashMode = if (restoreFlashOn) {
+                    ImageCapture.FLASH_MODE_ON
+                } else {
+                    ImageCapture.FLASH_MODE_OFF
+                }
+            }
             computeTargetExposureIndex(
                 cameraInfo = info,
-                flashEnabled = savedFlashMode == ImageCapture.FLASH_MODE_ON
+                flashEnabled = restoreFlashOn
             )?.let { restoreEv ->
                 runCatching { control.setExposureCompensationIndex(restoreEv) }
             }
@@ -1207,7 +1268,7 @@ private fun isMissedFlashBlackBitmap(bitmap: Bitmap, linearTonemapActive: Boolea
         val py = (startY + (gy * spanY) / grid).coerceIn(0, h - 1)
         for (gx in 0 until grid) {
             val px = (startX + (gx * spanX) / grid).coerceIn(0, w - 1)
-            val c = bitmap.getPixel(px, py)
+            val c = bitmap[px, py]
             val r = ((c ushr 16) and 0xFF) / 255f
             val g = ((c ushr 8) and 0xFF) / 255f
             val b = (c and 0xFF) / 255f

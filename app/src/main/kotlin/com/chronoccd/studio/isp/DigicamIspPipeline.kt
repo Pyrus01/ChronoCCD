@@ -3,7 +3,6 @@ package com.chronoccd.studio.isp
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.os.Build
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
 import com.chronoccd.studio.data.DigicamPersona
@@ -150,9 +149,7 @@ object DigicamIspPipeline {
      */
     fun encodeLinearBitmapToSrgb(source: Bitmap): Bitmap {
         require(!source.isRecycled) { "Cannot encode recycled bitmap" }
-        val readable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            source.config == Bitmap.Config.HARDWARE
-        ) {
+        val readable = if (source.config == Bitmap.Config.HARDWARE) {
             source.copy(Bitmap.Config.ARGB_8888, false)
         } else {
             source
