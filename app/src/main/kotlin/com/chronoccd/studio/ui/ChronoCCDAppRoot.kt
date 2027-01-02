@@ -45,7 +45,9 @@ import androidx.compose.material3.ToggleButtonShapes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -78,9 +80,20 @@ private data class ExpressiveNavItem(
 fun ChronoCCDAppRoot(
     sharedImageEvent: SharedImageEvent? = null,
     onSharedImageConsumed: () -> Unit = {},
+    volumeShutterSeq: Long = 0L,
+    onVolumeShutterActiveChanged: (Boolean) -> Unit = {},
     viewModel: ChronoCCDViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    var frontScreenFlashVisible by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.currentTab) {
+        val isCamera = uiState.currentTab == AppTab.CAMERA
+        onVolumeShutterActiveChanged(isCamera)
+        if (!isCamera) {
+            frontScreenFlashVisible = false
+        }
+    }
 
     LaunchedEffect(sharedImageEvent) {
         if (sharedImageEvent != null) {
@@ -119,10 +132,11 @@ fun ChronoCCDAppRoot(
         val motion = motionScheme
         val systemBarsInsets = WindowInsets.systemBars.asPaddingValues()
 
-        Scaffold(
-            containerColor = colorScheme.surface,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            bottomBar = {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Scaffold(
+                containerColor = colorScheme.surface,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                bottomBar = {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -245,7 +259,9 @@ fun ChronoCCDAppRoot(
                             onPickGalleryUri = viewModel::loadImageFromUri,
                             onOpenEditor = { viewModel.selectTab(AppTab.DARKROOM) },
                             onCaptureError = viewModel::showBannerMessage,
-                            onToggleFullSensorResolution = viewModel::toggleFullSensorResolution
+                            onToggleFullSensorResolution = viewModel::toggleFullSensorResolution,
+                            volumeShutterSeq = volumeShutterSeq,
+                            onFrontScreenFlashVisibleChanged = { frontScreenFlashVisible = it }
                         )
 
                         else -> EditorScreen(
@@ -269,6 +285,16 @@ fun ChronoCCDAppRoot(
                         )
                     }
                 }
+            }
+        }
+
+            if (frontScreenFlashVisible) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFFFFFBF4))
+                        .zIndex(100f)
+                )
             }
         }
     }

@@ -30,7 +30,7 @@ Everything you see in the live viewfinder is rendered in real time by a matching
 
 ---
 
-## The 5 Digicam Profiles
+## The 6 Digicam Profiles
 
 Swipe left/right across the viewfinder or Editor — or tap the side peek strips — to switch cameras on the fly:
 
@@ -41,6 +41,7 @@ Swipe left/right across the viewfinder or Editor — or tap the side peek strips
 | **Fujifilm FinePix F30** | `'06` | `4 MP` (`2048×1536`) | RP Processor II · Super CCD | `Q86` | `'06 12 24` | Lush Fujichrome emerald greens, low noise, smooth halo-free micro-contrast |
 | **Nikon Coolpix 4300** | `'03` | `1.3 MP` (`1280×960`) | Early Nikon ASIC | `Q73` | `DEC 24 2003` | Warm ochre-olive color science, watercolor NR smearing, soft outer corners |
 | **Kodak EasyShare** | `'04` | `0.8 MP` (`960×720`) | Kodak Color Science | `Q66` | `24.12.2004 17:49` | Golden-amber warmth, pushed reds & yellows, gritty consumer sharpening |
+| **Ricoh GR Digital** | `'05` | `1.5 MP` (`1440×1080`) | GR Engine · Hi-Contrast B&W | `Q76` | `'05 12 24` | Gritty street monochrome, yellow-orange contrast filter, crushed blacks & ISO 400 grain |
 
 > **Dual Resolution Toggle (`Retro` ↔ `FULL`):** Tap the top-bar badge anytime to toggle between each camera's authentic period pixel grid (`VGA`–`4 MP` with internal JPEG crunch + Lanczos-3 1080p upscale) and **Full Sensor Resolution** (up to `3840 px`, skipping OLPF/chroma blur/low-Q round-trip while preserving full CCD color, grain, flash, and quartz stamp). Your preference persists across restarts.
 
@@ -66,9 +67,14 @@ flowchart LR
 
 ## Highlights & Features
 
-- **Xenon Direct Flash Physics & Reliability**
+- **Hands-On Digicam Controls**
+  - **Tap-to-Focus & AE metering** with a classic 2000s **green AF box reticle** and haptic lock confirmation.
+  - **Pinch-to-Zoom** spanning the full logical multi-camera range (`0.5×` ultrawide → `1×` main → `5×` optical telephoto and beyond) with a live zoom readout pill.
+  - **Hardware Volume Up/Down shutter** when shooting in Camera mode.
+- **Xenon Direct Flash & Front Screen Flash**
   - Authentic cool-center / warm-edge radial flash falloff paired with `-0.6 EV` hardware AE headroom, adaptive bright-scene trim, and a **C¹-smooth hyperbolic highlight shoulder** so flash-lit faces and white fabric stay textured instead of blowing out.
   - Built-in **380 ms LED/3A cooldown** + `< 1 ms` raw black-frame detection + automatic **continuous Torch-as-Flash fallback** eliminates intermittent Camera2 strobe-desync black frames.
+  - **Front-camera Screen Flash:** boosts screen brightness with a full-window warm-ivory strobe for direct-flash selfies, restoring brightness unconditionally after capture.
   - Remembers your selected flash state across app restarts.
 - **4-Pass Phosphor Quartz Date Stamp**
   - Hexagonal 7/9-segment LED geometry with authentic `6°` rightward quartz slant and 4-pass phosphor halation (outer CCD bleed → inner glow → core → hot spine), cached to avoid per-frame allocations.

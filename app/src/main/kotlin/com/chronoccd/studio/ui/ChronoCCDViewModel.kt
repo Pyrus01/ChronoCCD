@@ -341,7 +341,7 @@ class ChronoCCDViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setDigitalZoom(zoom: Float) {
-        _uiState.update { it.copy(digitalZoom = zoom.coerceIn(0.5f, 10f)) }
+        _uiState.update { it.copy(digitalZoom = zoom.coerceIn(0.5f, 30f)) }
     }
 
     fun cycleTimestampStyle() {

@@ -11,6 +11,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -409,28 +411,33 @@ fun EditorScreen(
                     )
                 }
 
-                // Bottom-Center 5-Look Quick Selector Pill
+                // Bottom-Center 6-Look Quick Selector Pill
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = colorScheme.surfaceContainerHigh.copy(alpha = 0.84f),
                     border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.45f)),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
+                        .padding(horizontal = 12.dp)
                         .padding(bottom = 16.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 4.dp, vertical = 4.dp)
                     ) {
-                        NostalgicDigicamCatalog.forEachIndexed { idx, persona ->
+                        NostalgicDigicamCatalog.forEach { persona ->
                             val isSelected = persona.id == uiState.selectedPersona.id
-                            val shortTag = when (idx) {
-                                0 -> "IXUS"
-                                1 -> "T1"
-                                2 -> "F30"
-                                3 -> "E32"
-                                else -> "KDK"
+                            val shortTag = when (persona.id) {
+                                "ixus_70" -> "IXUS"
+                                "cyber_t1" -> "T1"
+                                "super_f30" -> "F30"
+                                "cool_e32" -> "E32"
+                                "exilim_s2" -> "KDK"
+                                "ricoh_grd" -> "GRD"
+                                else -> persona.shortCode.take(4)
                             }
                             val chipBg by animateColorAsState(
                                 targetValue = if (isSelected) colorScheme.primary else Color.Transparent,
@@ -445,7 +452,7 @@ fun EditorScreen(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(42.dp)
                                     .clip(CircleShape)
                                     .background(chipBg)
                                     .semantics { selected = isSelected }

@@ -529,8 +529,8 @@ object DigicamIspPipeline {
 
         val shotNoiseSigma = (spec.fineLumaGrain * tuning.ccdNoiseMultiplier * effectiveIsoNoiseScale * strength).coerceIn(0f, 0.035f)
         val sigmaLumaFloor = (spec.sigmaLumaFloor * tuning.ccdNoiseMultiplier * strength).coerceIn(0f, 0.045f)
-        val sigmaChromaBlotch = (spec.shadowChromaSpeckle * tuning.ccdNoiseMultiplier * strength).coerceIn(0f, 0.065f)
-        val satBoost = 1f + (spec.saturationBoost - 1f) * strength
+        val satBoost = (1f + (spec.saturationBoost - 1f) * strength).coerceAtLeast(0f)
+        val sigmaChromaBlotch = (spec.shadowChromaSpeckle * tuning.ccdNoiseMultiplier * strength * satBoost.coerceIn(0f, 1f)).coerceIn(0f, 0.065f)
 
         // Overwrite rLens / gLens / bLens in-place with Y / Cb / Cr
         val yTonePlane = rLens

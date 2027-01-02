@@ -340,7 +340,8 @@ object DigicamAgslShader {
                 shader.setFloatUniform("row1", m[3], m[4], m[5])
                 shader.setFloatUniform("row2", m[6], m[7], m[8])
                 shader.setFloatUniform("wbGains", spec.wbGainR, spec.wbGainG, spec.wbGainB)
-                shader.setFloatUniform("satBoost", 1f + (spec.saturationBoost - 1f) * strength)
+                val satBoost = (1f + (spec.saturationBoost - 1f) * strength).coerceAtLeast(0f)
+                shader.setFloatUniform("satBoost", satBoost)
                 val flashActive = tuning.xenonFlashEnabled
                 val effShadow = (spec.shadowRollOff * (if (flashActive) 0.90f else 1f) * strength).coerceIn(0f, 0.45f)
                 val effContrast = (spec.toneContrast * (if (flashActive) 0.85f else 1f) * strength).coerceIn(0f, 0.52f)
@@ -382,7 +383,7 @@ object DigicamAgslShader {
                 shader.setFloatUniform("bloomThreshold", effBloomThreshold)
                 shader.setFloatUniform("blueVioletFringe", spec.blueVioletFringeStrength * tuning.chromaticAberrationMultiplier * strength)
                 shader.setFloatUniform("fineGrain", spec.fineLumaGrain * tuning.ccdNoiseMultiplier * strength)
-                shader.setFloatUniform("chromaBlotch", spec.shadowChromaSpeckle * tuning.ccdNoiseMultiplier * strength)
+                shader.setFloatUniform("chromaBlotch", spec.shadowChromaSpeckle * tuning.ccdNoiseMultiplier * strength * satBoost.coerceIn(0f, 1f))
                 shader.setFloatUniform(
                     "cornerSoftness",
                     (if (tuning.useFullSensorResolution) spec.cornerSoftness * 0.35f else spec.cornerSoftness) * strength
@@ -415,6 +416,7 @@ object DigicamAgslShader {
                 val m = spec.colorMatrix3x3
                 val c = 1f + 0.28f * spec.toneContrast * strength
                 val offset = (-spec.shadowRollOff * strength * 52f)
+                val satBoost = (1f + (spec.saturationBoost - 1f) * strength).coerceAtLeast(0f)
                 val cm = ColorMatrix(
                     floatArrayOf(
                         m[0] * spec.wbGainR * c, m[1] * spec.wbGainR * c, m[2] * spec.wbGainR * c, 0f, offset,
@@ -423,6 +425,9 @@ object DigicamAgslShader {
                         0f, 0f, 0f, 1f, 0f
                     )
                 )
+                if (satBoost <= 0.01f) {
+                    cm.postConcat(ColorMatrix().apply { setSaturation(0f) })
+                }
                 RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(cm)).asComposeRenderEffect()
             }.getOrNull()
         }

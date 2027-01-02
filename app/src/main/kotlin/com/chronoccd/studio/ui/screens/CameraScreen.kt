@@ -1,7 +1,9 @@
 package com.chronoccd.studio.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -17,6 +19,7 @@ import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,6 +27,7 @@ import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -42,7 +46,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -95,6 +101,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -102,6 +109,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -138,12 +146,28 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+private enum class AfReticleState { FOCUSING, LOCKED, FAILED }
+
+private data class AfReticleUi(
+    val position: Offset,
+    val state: AfReticleState,
+    val seq: Long
+)
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -163,13 +187,16 @@ fun CameraScreen(
     onOpenEditor: () -> Unit,
     modifier: Modifier = Modifier,
     onCaptureError: (String) -> Unit = {},
-    onToggleFullSensorResolution: () -> Unit = {}
+    onToggleFullSensorResolution: () -> Unit = {},
+    volumeShutterSeq: Long = 0L,
+    onFrontScreenFlashVisibleChanged: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val haptic = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
     val motion = motionScheme
+    val density = LocalDensity.current
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -261,6 +288,38 @@ fun CameraScreen(
     var flashMissStreak by remember { mutableIntStateOf(0) }
     var useTorchFlashFallback by remember { mutableStateOf(false) }
 
+    // Tap-to-focus AF reticle & pinch-to-zoom state
+    var afReticle by remember { mutableStateOf<AfReticleUi?>(null) }
+    var afSeq by remember { mutableLongStateOf(0L) }
+    var isPinchingZoom by remember { mutableStateOf(false) }
+
+    val latestHasCameraPermission by rememberUpdatedState(hasCameraPermission)
+    val latestDigitalZoom by rememberUpdatedState(uiState.digitalZoom)
+    val latestMinZoom by rememberUpdatedState(minZoomRatio)
+    val latestMaxZoom by rememberUpdatedState(maxZoomRatio)
+    val latestIsFrontCamera by rememberUpdatedState(uiState.isFrontCamera)
+    val latestLinearTonemapActive by rememberUpdatedState(linearTonemapActive)
+    val latestCameraControl by rememberUpdatedState(cameraControlRef)
+    val latestCameraInfo by rememberUpdatedState(cameraInfoRef)
+    val latestImageCapture by rememberUpdatedState(imageCaptureRef)
+    val latestPreviewView by rememberUpdatedState(previewViewRef)
+    val latestOnSwipeNextLook by rememberUpdatedState(onSwipeNextLook)
+    val latestOnSwipePrevLook by rememberUpdatedState(onSwipePrevLook)
+    val latestOnSetZoom by rememberUpdatedState(onSetZoom)
+    val latestOnCapturePhoto by rememberUpdatedState(onCapturePhoto)
+    val latestOnCaptureError by rememberUpdatedState(onCaptureError)
+    val latestOnFrontScreenFlashVisibleChanged by rememberUpdatedState(onFrontScreenFlashVisibleChanged)
+    val latestPendingCapturesCount by rememberUpdatedState(uiState.pendingCapturesCount)
+
+    LaunchedEffect(afReticle?.seq, afReticle?.state) {
+        val current = afReticle ?: return@LaunchedEffect
+        val timeoutMs = if (current.state == AfReticleState.FOCUSING) 3500L else 1400L
+        delay(timeoutMs)
+        if (afReticle?.seq == current.seq && afReticle?.state == current.state) {
+            afReticle = null
+        }
+    }
+
     // Live smoothed accelerometer roll-angle horizon indicator (gated against flat-lay jitter)
     var rollAngleDeg by remember { mutableFloatStateOf(0f) }
     var isFlatLay by remember { mutableStateOf(false) }
@@ -326,10 +385,10 @@ fun CameraScreen(
         }
     }
 
-    // Xenon flash screen burst state triggered on shutter press
+    // Xenon flash screen burst state triggered on rear shutter press only
     var flashBurstVisible by remember { mutableStateOf(false) }
     LaunchedEffect(isTakingPicture) {
-        if (isTakingPicture && uiState.ispTuning.xenonFlashEnabled) {
+        if (isTakingPicture && uiState.ispTuning.xenonFlashEnabled && !uiState.isFrontCamera) {
             flashBurstVisible = true
             delay(160)
             flashBurstVisible = false
@@ -348,6 +407,7 @@ fun CameraScreen(
         var boundProvider: ProcessCameraProvider? = null
         flashMissStreak = 0
         useTorchFlashFallback = false
+        afReticle = null
         val pv = previewViewRef
         if (hasCameraPermission && pv != null) {
             val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
@@ -377,7 +437,7 @@ fun CameraScreen(
                         .setResolutionSelector(highResSelector)
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                         .setFlashMode(
-                            if (uiState.ispTuning.xenonFlashEnabled) {
+                            if (uiState.ispTuning.xenonFlashEnabled && !uiState.isFrontCamera) {
                                 ImageCapture.FLASH_MODE_ON
                             } else {
                                 ImageCapture.FLASH_MODE_OFF
@@ -414,7 +474,10 @@ fun CameraScreen(
                         onSetZoom(clampedZoom)
                     }
                     camera.cameraControl.setZoomRatio(clampedZoom)
-                    computeTargetExposureIndex(camera.cameraInfo, uiState.ispTuning.xenonFlashEnabled)?.let { evIndex ->
+                    computeTargetExposureIndex(
+                        camera.cameraInfo,
+                        uiState.ispTuning.xenonFlashEnabled && !uiState.isFrontCamera
+                    )?.let { evIndex ->
                         camera.cameraControl.setExposureCompensationIndex(evIndex)
                     }
                 }.onFailure { err ->
@@ -426,6 +489,7 @@ fun CameraScreen(
         }
         onDispose {
             isDisposed = true
+            latestOnFrontScreenFlashVisibleChanged(false)
             runCatching { cameraControlRef?.enableTorch(false) }
             runCatching { boundProvider?.unbindAll() }
             imageCaptureRef = null
@@ -440,9 +504,16 @@ fun CameraScreen(
         }
     }
 
-    LaunchedEffect(uiState.ispTuning.xenonFlashEnabled, imageCaptureRef, cameraControlRef, cameraInfoRef) {
+    LaunchedEffect(
+        uiState.ispTuning.xenonFlashEnabled,
+        uiState.isFrontCamera,
+        imageCaptureRef,
+        cameraControlRef,
+        cameraInfoRef
+    ) {
         runCatching {
-            imageCaptureRef?.flashMode = if (uiState.ispTuning.xenonFlashEnabled) {
+            val useHardwareFlash = uiState.ispTuning.xenonFlashEnabled && !uiState.isFrontCamera
+            imageCaptureRef?.flashMode = if (useHardwareFlash) {
                 ImageCapture.FLASH_MODE_ON
             } else {
                 ImageCapture.FLASH_MODE_OFF
@@ -450,7 +521,7 @@ fun CameraScreen(
             val info = cameraInfoRef
             val control = cameraControlRef
             if (info != null && control != null) {
-                computeTargetExposureIndex(info, uiState.ispTuning.xenonFlashEnabled)?.let { evIndex ->
+                computeTargetExposureIndex(info, useHardwareFlash)?.let { evIndex ->
                     control.setExposureCompensationIndex(evIndex)
                 }
             }
@@ -617,43 +688,143 @@ fun CameraScreen(
                     .clip(RoundedCornerShape(34.dp))
                     .background(colorScheme.surfaceContainerLowest)
                     .onSizeChanged { viewfinderSize = it }
-                    .pointerInput(uiState.selectedPersona.id) {
-                        var totalDrag = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { totalDrag = 0f },
-                            onHorizontalDrag = { change, dragAmount ->
-                                change.consume()
-                                totalDrag += dragAmount
-                                coroutineScope.launch {
-                                    dragOffsetX.snapTo(totalDrag.coerceIn(-220f, 220f))
-                                }
-                            },
-                            onDragEnd = {
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            val touchSlop = viewConfiguration.touchSlop
+                            var totalMoved = 0f
+                            var totalHorizontalDrag = 0f
+                            var isDraggingLook = false
+                            var isPinching = false
+                            var activePinchZoom = latestDigitalZoom
+                            var lastPointerPos = down.position
+                            var releaseConsumed = false
+                            var gestureEnded = false
+
+                            while (!gestureEnded) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
                                 when {
-                                    totalDrag < -75f -> {
-                                        swipeDirection = 1
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onSwipeNextLook()
+                                    pressed.size >= 2 -> {
+                                        if (!isPinching) {
+                                            isPinching = true
+                                            isPinchingZoom = true
+                                            isDraggingLook = false
+                                            activePinchZoom = latestDigitalZoom
+                                            coroutineScope.launch { dragOffsetX.snapTo(0f) }
+                                        }
+                                        val zoomDelta = event.calculateZoom()
+                                        if (zoomDelta != 1f) {
+                                            val nextZoom = (activePinchZoom * zoomDelta)
+                                                .coerceIn(latestMinZoom, latestMaxZoom)
+                                            activePinchZoom = nextZoom
+                                            runCatching { latestCameraControl?.setZoomRatio(nextZoom) }
+                                            latestOnSetZoom(nextZoom)
+                                        }
+                                        event.changes.forEach { it.consume() }
                                     }
-                                    totalDrag > 75f -> {
-                                        swipeDirection = -1
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onSwipePrevLook()
+                                    pressed.size == 1 && !isPinching -> {
+                                        val change = pressed.first()
+                                        val dx = change.position.x - change.previousPosition.x
+                                        val dy = change.position.y - change.previousPosition.y
+                                        totalMoved += hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                        lastPointerPos = change.position
+
+                                        if (!isDraggingLook && !change.isConsumed) {
+                                            val startDx = change.position.x - down.position.x
+                                            val startDy = change.position.y - down.position.y
+                                            if (abs(startDx) > touchSlop && abs(startDx) >= abs(startDy)) {
+                                                isDraggingLook = true
+                                            }
+                                        }
+                                        if (isDraggingLook) {
+                                            change.consume()
+                                            totalHorizontalDrag = change.position.x - down.position.x
+                                            coroutineScope.launch {
+                                                dragOffsetX.snapTo(totalHorizontalDrag.coerceIn(-220f, 220f))
+                                            }
+                                        }
                                     }
-                                }
-                                coroutineScope.launch {
-                                    dragOffsetX.animateTo(
-                                        targetValue = 0f,
-                                        animationSpec = motion.defaultSpatialSpec()
-                                    )
-                                }
-                            },
-                            onDragCancel = {
-                                coroutineScope.launch {
-                                    dragOffsetX.animateTo(0f, animationSpec = motion.defaultSpatialSpec())
+                                    pressed.isEmpty() -> {
+                                        releaseConsumed = event.changes.any { it.isConsumed }
+                                        event.changes.firstOrNull()?.let { lastPointerPos = it.position }
+                                        gestureEnded = true
+                                    }
+                                    else -> {
+                                        // Still pinching with one finger lifted momentarily; consume to prevent look swipe
+                                        event.changes.forEach { it.consume() }
+                                    }
                                 }
                             }
-                        )
+
+                            when {
+                                isPinching -> {
+                                    isPinchingZoom = false
+                                }
+                                isDraggingLook -> {
+                                    when {
+                                        totalHorizontalDrag < -75f -> {
+                                            swipeDirection = 1
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            latestOnSwipeNextLook()
+                                        }
+                                        totalHorizontalDrag > 75f -> {
+                                            swipeDirection = -1
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            latestOnSwipePrevLook()
+                                        }
+                                    }
+                                    coroutineScope.launch {
+                                        dragOffsetX.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = motion.defaultSpatialSpec()
+                                        )
+                                    }
+                                }
+                                !releaseConsumed && totalMoved <= touchSlop && latestHasCameraPermission -> {
+                                    val pv = latestPreviewView
+                                    val ctrl = latestCameraControl
+                                    if (pv != null && ctrl != null) {
+                                        val seq = afSeq + 1L
+                                        afSeq = seq
+                                        val tapPos = lastPointerPos
+                                        afReticle = AfReticleUi(tapPos, AfReticleState.FOCUSING, seq)
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+
+                                        runCatching {
+                                            val point = pv.meteringPointFactory.createPoint(tapPos.x, tapPos.y)
+                                            val action = FocusMeteringAction.Builder(
+                                                point,
+                                                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                            ).setAutoCancelDuration(4, TimeUnit.SECONDS).build()
+                                            val future = ctrl.startFocusAndMetering(action)
+                                            future.addListener(
+                                                {
+                                                    val focused = runCatching {
+                                                        future.get().isFocusSuccessful
+                                                    }.getOrDefault(false)
+                                                    if (afReticle?.seq == seq) {
+                                                        afReticle = AfReticleUi(
+                                                            position = tapPos,
+                                                            state = if (focused) AfReticleState.LOCKED else AfReticleState.FAILED,
+                                                            seq = seq
+                                                        )
+                                                        if (focused) {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        }
+                                                    }
+                                                },
+                                                ContextCompat.getMainExecutor(context)
+                                            )
+                                        }.onFailure {
+                                            if (afReticle?.seq == seq) {
+                                                afReticle = AfReticleUi(tapPos, AfReticleState.FAILED, seq)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
             ) {
                 if (hasCameraPermission) {
@@ -799,6 +970,88 @@ fun CameraScreen(
                     }
                 }
 
+                // Retro 2000s Corner-Bracket AF Box Reticle
+                afReticle?.let { reticle ->
+                    val reticleSizeDp = 68.dp
+                    val halfReticlePx = with(density) { (reticleSizeDp / 2).toPx() }
+                    val reticleScale = remember(reticle.seq) { Animatable(1.18f) }
+                    LaunchedEffect(reticle.seq) {
+                        reticleScale.animateTo(1.0f, animationSpec = motion.fastSpatialSpec())
+                    }
+                    val reticleColor by animateColorAsState(
+                        targetValue = when (reticle.state) {
+                            AfReticleState.FOCUSING -> Color.White.copy(alpha = 0.92f)
+                            AfReticleState.LOCKED -> Color(0xFF2EE648)
+                            AfReticleState.FAILED -> Color(0xFFFF5252)
+                        },
+                        animationSpec = motion.fastEffectsSpec(),
+                        label = "afReticleColor"
+                    )
+                    Canvas(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    (reticle.position.x - halfReticlePx).roundToInt(),
+                                    (reticle.position.y - halfReticlePx).roundToInt()
+                                )
+                            }
+                            .size(reticleSizeDp)
+                            .graphicsLayer {
+                                scaleX = reticleScale.value
+                                scaleY = reticleScale.value
+                            }
+                    ) {
+                        val w = size.width
+                        val h = size.height
+                        val corner = 15.dp.toPx()
+                        val stroke = 2.dp.toPx()
+                        val tickStroke = 1.5.dp.toPx()
+                        val tickLen = 4.dp.toPx()
+                        val cx = w / 2f
+                        val cy = h / 2f
+
+                        // Top-left bracket
+                        drawLine(reticleColor, Offset(0f, 0f), Offset(corner, 0f), stroke, StrokeCap.Square)
+                        drawLine(reticleColor, Offset(0f, 0f), Offset(0f, corner), stroke, StrokeCap.Square)
+                        // Top-right bracket
+                        drawLine(reticleColor, Offset(w, 0f), Offset(w - corner, 0f), stroke, StrokeCap.Square)
+                        drawLine(reticleColor, Offset(w, 0f), Offset(w, corner), stroke, StrokeCap.Square)
+                        // Bottom-left bracket
+                        drawLine(reticleColor, Offset(0f, h), Offset(corner, h), stroke, StrokeCap.Square)
+                        drawLine(reticleColor, Offset(0f, h), Offset(0f, h - corner), stroke, StrokeCap.Square)
+                        // Bottom-right bracket
+                        drawLine(reticleColor, Offset(w, h), Offset(w - corner, h), stroke, StrokeCap.Square)
+                        drawLine(reticleColor, Offset(w, h), Offset(w, h - corner), stroke, StrokeCap.Square)
+
+                        // Center crosshair ticks
+                        drawLine(reticleColor, Offset(cx - tickLen, cy), Offset(cx + tickLen, cy), tickStroke, StrokeCap.Square)
+                        drawLine(reticleColor, Offset(cx, cy - tickLen), Offset(cx, cy + tickLen), tickStroke, StrokeCap.Square)
+                    }
+                }
+
+                // Live Pinch Zoom Readout Pill (shown while pinching or between preset stops)
+                val matchesPresetStop = zoomStops.any { abs(uiState.digitalZoom - it.first) < 0.2f }
+                if (hasCameraPermission && (isPinchingZoom || !matchesPresetStop)) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+                        border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.50f)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 72.dp)
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%.1f×", uiState.digitalZoom),
+                            style = typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
                 // Bottom-Center Dynamic Supported Zoom Pill
                 if (hasCameraPermission && zoomStops.isNotEmpty()) {
                     Surface(
@@ -926,19 +1179,21 @@ fun CameraScreen(
                 }
             }
 
-            // Center: M3 Expressive Hero Shutter Button (supports continuous background capture)
+            // Center: M3 Expressive Hero Shutter Button (supports continuous background capture & volume shutter)
             val shutterBusy = isTakingPicture || uiState.pendingCapturesCount >= ChronoCCDViewModel.MAX_PENDING_CAPTURES
-            ExpressiveHeroActionButton(
-                enabled = hasCameraPermission && !shutterBusy,
-                busy = shutterBusy,
-                onClick = {
+            val triggerShutter = {
+                if (latestHasCameraPermission &&
+                    !isTakingPicture &&
+                    latestPendingCapturesCount < ChronoCCDViewModel.MAX_PENDING_CAPTURES
+                ) {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    val capture = imageCaptureRef
-                    val control = cameraControlRef
-                    val info = cameraInfoRef
-                    val isFront = uiState.isFrontCamera
-                    val isLinearTonemap = linearTonemapActive
-                    val wantHardwareFlash = uiState.ispTuning.xenonFlashEnabled &&
+                    val capture = latestImageCapture
+                    val control = latestCameraControl
+                    val info = latestCameraInfo
+                    val isFront = latestIsFrontCamera
+                    val isLinearTonemap = latestLinearTonemapActive
+                    val wantFrontScreenFlash = latestXenonFlashEnabled && isFront
+                    val wantHardwareFlash = latestXenonFlashEnabled &&
                         !isFront &&
                         (info?.hasFlashUnit() == true)
                     if (capture != null) {
@@ -954,51 +1209,64 @@ fun CameraScreen(
                                 }
 
                                 // STEP 1: Strictly use the ImageCapture still, never the preview stream
-                                val result: Result<Bitmap> = if (
-                                    wantHardwareFlash &&
-                                    useTorchFlashFallback &&
-                                    control != null
-                                ) {
-                                    captureWithTorchAsFlash(
-                                        capture = capture,
-                                        control = control,
-                                        info = info,
-                                        decodeExecutor = captureDecodeExecutor,
-                                        isFrontCamera = isFront,
-                                        isFlashCurrentlyEnabled = { latestXenonFlashEnabled }
-                                    )
-                                } else {
-                                    val primary = captureStillBitmap(capture, captureDecodeExecutor, isFront)
-                                    val primaryBmp = primary.getOrNull()
-                                    val missedFlash = wantHardwareFlash &&
-                                        primaryBmp != null &&
-                                        control != null &&
-                                        withContext(Dispatchers.Default) {
-                                            isMissedFlashBlackBitmap(primaryBmp, isLinearTonemap)
-                                        }
-                                    if (missedFlash) {
-                                        Log.w(
-                                            "ChronoCCD_Flash",
-                                            "Detected missed-flash black frame from FLASH_MODE_ON; retrying with continuous torch fallback"
+                                val result: Result<Bitmap> = when {
+                                    wantFrontScreenFlash -> {
+                                        captureWithFrontScreenFlash(
+                                            context = context,
+                                            capture = capture,
+                                            decodeExecutor = captureDecodeExecutor,
+                                            onScreenFlashVisibleChanged = latestOnFrontScreenFlashVisibleChanged
                                         )
-                                        if (!primaryBmp.isRecycled) primaryBmp.recycle()
-                                        flashMissStreak += 1
-                                        if (flashMissStreak >= 2) {
-                                            useTorchFlashFallback = true
-                                        }
+                                    }
+                                    wantHardwareFlash &&
+                                        useTorchFlashFallback &&
+                                        control != null -> {
                                         captureWithTorchAsFlash(
                                             capture = capture,
                                             control = control,
                                             info = info,
                                             decodeExecutor = captureDecodeExecutor,
                                             isFrontCamera = isFront,
-                                            isFlashCurrentlyEnabled = { latestXenonFlashEnabled }
+                                            isFlashCurrentlyEnabled = {
+                                                latestXenonFlashEnabled && !latestIsFrontCamera
+                                            }
                                         )
-                                    } else {
-                                        if (wantHardwareFlash && primaryBmp != null) {
-                                            flashMissStreak = 0
+                                    }
+                                    else -> {
+                                        val primary = captureStillBitmap(capture, captureDecodeExecutor, isFront)
+                                        val primaryBmp = primary.getOrNull()
+                                        val missedFlash = wantHardwareFlash &&
+                                            primaryBmp != null &&
+                                            control != null &&
+                                            withContext(Dispatchers.Default) {
+                                                isMissedFlashBlackBitmap(primaryBmp, isLinearTonemap)
+                                            }
+                                        if (missedFlash) {
+                                            Log.w(
+                                                "ChronoCCD_Flash",
+                                                "Detected missed-flash black frame from FLASH_MODE_ON; retrying with continuous torch fallback"
+                                            )
+                                            if (!primaryBmp.isRecycled) primaryBmp.recycle()
+                                            flashMissStreak += 1
+                                            if (flashMissStreak >= 2) {
+                                                useTorchFlashFallback = true
+                                            }
+                                            captureWithTorchAsFlash(
+                                                capture = capture,
+                                                control = control,
+                                                info = info,
+                                                decodeExecutor = captureDecodeExecutor,
+                                                isFrontCamera = isFront,
+                                                isFlashCurrentlyEnabled = {
+                                                    latestXenonFlashEnabled && !latestIsFrontCamera
+                                                }
+                                            )
+                                        } else {
+                                            if (wantHardwareFlash && primaryBmp != null) {
+                                                flashMissStreak = 0
+                                            }
+                                            primary
                                         }
-                                        primary
                                     }
                                 }
 
@@ -1007,24 +1275,38 @@ fun CameraScreen(
                                 }
 
                                 result.onSuccess { bmp ->
-                                    onCapturePhoto(bmp, "Camera", isLinearTonemap)
+                                    latestOnCapturePhoto(bmp, "Camera", isLinearTonemap)
                                 }.onFailure { err ->
                                     Log.e("ChronoCCD_Step1", "ImageCapture failed: ${err.message}", err)
-                                    onCaptureError("Capture failed: ${err.message ?: "camera error"}")
+                                    latestOnCaptureError("Capture failed: ${err.message ?: "camera error"}")
                                 }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Throwable) {
                                 Log.e("ChronoCCD_Step1", "Shutter capture error: ${e.message}", e)
-                                onCaptureError("Capture failed: ${e.message ?: "camera error"}")
+                                latestOnCaptureError("Capture failed: ${e.message ?: "camera error"}")
                             } finally {
                                 isTakingPicture = false
                             }
                         }
                     } else {
-                        onCaptureError("Camera is still initializing…")
+                        latestOnCaptureError("Camera is still initializing…")
                     }
                 }
+            }
+
+            var lastHandledVolumeSeq by remember { mutableLongStateOf(volumeShutterSeq) }
+            LaunchedEffect(volumeShutterSeq) {
+                if (volumeShutterSeq != lastHandledVolumeSeq) {
+                    lastHandledVolumeSeq = volumeShutterSeq
+                    triggerShutter()
+                }
+            }
+
+            ExpressiveHeroActionButton(
+                enabled = hasCameraPermission && !shutterBusy,
+                busy = shutterBusy,
+                onClick = triggerShutter
             )
 
             // Right: Expressive Squircle Flip Camera Tile
@@ -1192,6 +1474,44 @@ private suspend fun captureStillBitmap(
             }
         }
     )
+}
+
+/**
+ * Full-window warm-ivory screen strobe for front-camera flash. Temporarily boosts window
+ * brightness to maximum while illuminating the subject, then unconditionally restores both
+ * brightness and overlay visibility inside [NonCancellable] cleanup.
+ */
+private suspend fun captureWithFrontScreenFlash(
+    context: Context,
+    capture: ImageCapture,
+    decodeExecutor: Executor,
+    onScreenFlashVisibleChanged: (Boolean) -> Unit
+): Result<Bitmap> {
+    val window = context.findActivity()?.window
+    val originalBrightness = window?.attributes?.screenBrightness
+        ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    return try {
+        withContext(Dispatchers.Main.immediate) {
+            window?.let { w ->
+                w.attributes = w.attributes.apply {
+                    screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+                }
+            }
+            onScreenFlashVisibleChanged(true)
+        }
+        // Allow OLED peak-brightness ramp and front AE/AWB convergence on lit face
+        delay(320L)
+        captureStillBitmap(capture, decodeExecutor, isFrontCamera = true)
+    } finally {
+        withContext(NonCancellable + Dispatchers.Main.immediate) {
+            onScreenFlashVisibleChanged(false)
+            window?.let { w ->
+                w.attributes = w.attributes.apply {
+                    screenBrightness = originalBrightness
+                }
+            }
+        }
+    }
 }
 
 /**

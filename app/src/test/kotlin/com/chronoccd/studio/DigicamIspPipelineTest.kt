@@ -13,10 +13,13 @@ import java.time.LocalDateTime
 class DigicamIspPipelineTest {
 
     @Test
-    fun catalogHasFiveDistinct2000sDigicams() {
-        assertEquals(5, NostalgicDigicamCatalog.size)
+    fun catalogHasSixDistinct2000sDigicams() {
+        assertEquals(6, NostalgicDigicamCatalog.size)
         val ids = NostalgicDigicamCatalog.map { it.id }.toSet()
-        assertEquals(setOf("ixus_70", "cyber_t1", "super_f30", "cool_e32", "exilim_s2"), ids)
+        assertEquals(
+            setOf("ixus_70", "cyber_t1", "super_f30", "cool_e32", "exilim_s2", "ricoh_grd"),
+            ids
+        )
 
         for (camera in NostalgicDigicamCatalog) {
             assertEquals(9, camera.ispSpec.colorMatrix3x3.size)
@@ -28,13 +31,18 @@ class DigicamIspPipelineTest {
             assertTrue(camera.ispSpec.exposureBiasGain in 1.4f..1.8f)
             assertTrue(camera.ispSpec.whiteClipLinear in 0.72f..0.82f)
             assertTrue(camera.ispSpec.sigmaLumaFloor in 0.014f..0.030f)
-            assertTrue(camera.ispSpec.shadowChromaSpeckle in 0.025f..0.045f)
+            if (camera.id == "ricoh_grd") {
+                assertEquals(0f, camera.ispSpec.saturationBoost, 0f)
+                assertEquals(0f, camera.ispSpec.shadowChromaSpeckle, 0f)
+            } else {
+                assertTrue(camera.ispSpec.shadowChromaSpeckle in 0.025f..0.045f)
+            }
         }
-        assertEquals(5, NostalgicDigicamCatalog.map { it.ispSpec.sensorLongEdgePx }.toSet().size)
-        assertEquals(5, NostalgicDigicamCatalog.map { it.ispSpec.usmCrispness }.toSet().size)
-        assertEquals(5, NostalgicDigicamCatalog.map { it.ispSpec.jpegQuality }.toSet().size)
-        assertEquals(5, NostalgicDigicamCatalog.map { it.ispSpec.sigmaLumaFloor }.toSet().size)
-        assertEquals(5, NostalgicDigicamCatalog.map { it.ispSpec.shadowChromaSpeckle }.toSet().size)
+        assertEquals(6, NostalgicDigicamCatalog.map { it.ispSpec.sensorLongEdgePx }.toSet().size)
+        assertEquals(6, NostalgicDigicamCatalog.map { it.ispSpec.usmCrispness }.toSet().size)
+        assertEquals(6, NostalgicDigicamCatalog.map { it.ispSpec.jpegQuality }.toSet().size)
+        assertEquals(6, NostalgicDigicamCatalog.map { it.ispSpec.sigmaLumaFloor }.toSet().size)
+        assertEquals(6, NostalgicDigicamCatalog.map { it.ispSpec.shadowChromaSpeckle }.toSet().size)
     }
 
     @Test

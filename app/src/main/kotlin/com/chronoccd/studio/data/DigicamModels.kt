@@ -567,6 +567,67 @@ val NostalgicDigicamCatalog: List<DigicamPersona> = listOf(
             usmHaloLimit = 0.072f,
             jpegQuality = 66
         )
+    ),
+
+    // 6. Ricoh GR Digital (2005) — 1.5 MP (1440x1080) high-contrast B&W street CCD, yellow-orange filter, gritty ISO 400 grain, Q76 JPEG
+    DigicamPersona(
+        id = "ricoh_grd",
+        shortCode = "GR-D",
+        displayName = "Ricoh GR Digital",
+        inspiredByModel = "Ricoh GR Digital (Hi-Contrast B&W)",
+        releaseYear = 2005,
+        sensorBadge = "1.5MP (1440×1080) B&W CCD",
+        ispChipName = "GR Engine",
+        megapixelLabel = "1.5 MP",
+        isoDefaultLabel = "ISO 400",
+        tagline = "1.5MP (1440×1080) • Gritty high-contrast B&W, punchy grain & Q76 JPEG",
+        characteristicSummary = "1.5MP (1440×1080) street monochrome pipeline: deep crushed blacks, yellow-orange contrast filtration, tactile ISO 400 grain, crisp 28mm USM, and Q76 JPEG.",
+        accentColor = Color(0xFFB8C0CC),
+        defaultTimestampFormat = TimestampFormat.CLASSIC_JP,
+        defaultTimestampColor = TimestampLedColor.RED_ORANGE,
+        ispSpec = DigicamIspSpec(
+            sensorLongEdgePx = 1440,
+            sensorPitchScale = 0.82f,
+            olpfLowPassStrength = 0.45f,
+            cornerSoftness = 0.19f,
+            caKr = 0.00090f,
+            caKb = 0.00095f,
+            edgeCaFringingPx = 1.05f,
+            barrelDistortion = 0.022f,
+            lensVignette = 0.095f,
+            veilingFlare = 0.03f,
+            pointLightBloomThreshold = 0.82f,
+            pointLightBloomSigmaPx = 3.0f,
+            blueVioletFringeStrength = 0.0f,
+            blackClipLinear = 0.048f,
+            exposureBiasGain = 1.55f,
+            whiteClipLinear = 0.76f,
+            wbGainR = 1.18f,
+            wbGainG = 1.00f,
+            wbGainB = 0.78f,
+            colorMatrix3x3 = floatArrayOf(
+                 1.10f, -0.05f, -0.05f,
+                -0.04f,  1.08f, -0.04f,
+                -0.04f, -0.06f,  1.10f
+            ),
+            shadowCyanGreenTint = 0.0f,
+            highlightMagentaTilt = 0.0f,
+            saturationBoost = 0.0f,
+            shadowRollOff = 0.44f,
+            highlightShoulder = 0.76f,
+            midtoneGamma = 0.85f,
+            toneContrast = 0.46f,
+            highlightBloomAmount = 0.09f,
+            verticalSmearStrength = 0.04f,
+            fineLumaGrain = 0.026f,
+            sigmaLumaFloor = 0.028f,
+            shadowChromaSpeckle = 0.0f,
+            deClaritySoftness = 0.18f,
+            usmRadiusPx = 1.15f,
+            usmCrispness = 0.62f,
+            usmHaloLimit = 0.064f,
+            jpegQuality = 76
+        )
     )
 )
 
